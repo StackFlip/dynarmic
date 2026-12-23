@@ -236,6 +236,7 @@ if ("A64" IN_LIST DYNARMIC_FRONTENDS)
         frontend/A64/translate/impl/simd_fp16.cpp
         frontend/A64/translate/impl/simd_modified_immediate.cpp
         frontend/A64/translate/impl/simd_permute.cpp
+        frontend/A64/translate/impl/simd_rounding_doubling_accumulate.cpp
         frontend/A64/translate/impl/simd_scalar_pairwise.cpp
         frontend/A64/translate/impl/simd_scalar_shift_by_immediate.cpp
         frontend/A64/translate/impl/simd_scalar_three_same.cpp
