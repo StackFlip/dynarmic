@@ -346,6 +346,10 @@ struct UserConfig {
     /// backward links of every cycle still do).
     bool halt_check_all_links = false;
 
+    /// When true, indirect branches and returns check halt_reason before they dispatch without leaving Run().
+    /// Otherwise a loop made only of indirect branches does not see HaltExecution.
+    bool halt_check_indirect = false;
+
     /// x86Sim: when non-zero, the block at this guest PC is emitted as a hand-written x86 objc_msgSend
     /// cache probe (no A64 translate, no CallSVC). Hits FastDispatch to the IMP; misses go to uncached.
     std::uint64_t inline_objc_msgsend = 0;

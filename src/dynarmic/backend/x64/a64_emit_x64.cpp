@@ -2957,6 +2957,10 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::PopRSBHint, IR::LocationDescriptor i
         code.ReturnFromRunCode();
         return;
     }
+    if (conf.halt_check_indirect) {
+        code.cmp(dword[r15 + JSO(halt_reason)], 0);
+        code.jne(code.GetForceReturnFromRunCodeAddress());
+    }
 
     // x86Sim Perf 7: the shared pop handler's hit path inline, so every return site has its own indirect jump
     // (the host's predictor keys on the jump's address: one shared `jmp rax` for every guest return mispredicted 39%
@@ -2998,6 +3002,10 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::FastDispatchHint, IR::LocationDescri
     if (!conf.HasOptimization(OptimizationFlag::FastDispatch) || is_single_step) {
         code.ReturnFromRunCode();
         return;
+    }
+    if (conf.halt_check_indirect) {
+        code.cmp(dword[r15 + JSO(halt_reason)], 0);
+        code.jne(code.GetForceReturnFromRunCodeAddress());
     }
     if (InlineFastDispatch()) {
         EmitInlineFastDispatch(initial_location, false);
