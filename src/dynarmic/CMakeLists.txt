@@ -214,6 +214,7 @@ if ("A64" IN_LIST DYNARMIC_FRONTENDS)
         frontend/A64/translate/impl/floating_point_data_processing_one_register.cpp
         frontend/A64/translate/impl/floating_point_data_processing_three_register.cpp
         frontend/A64/translate/impl/floating_point_data_processing_two_register.cpp
+        frontend/A64/translate/impl/floating_point_round_to_sized_integer.cpp
         frontend/A64/translate/impl/impl.cpp
         frontend/A64/translate/impl/impl.h
         frontend/A64/translate/impl/load_store_atomic.cpp
