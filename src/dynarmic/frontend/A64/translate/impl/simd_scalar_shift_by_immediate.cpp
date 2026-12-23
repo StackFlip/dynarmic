@@ -7,6 +7,7 @@
 
 #include "dynarmic/common/fp/rounding_mode.h"
 #include "dynarmic/frontend/A64/translate/impl/impl.h"
+#include "dynarmic/frontend/A64/translate/impl/simd_fp16.h"
 
 namespace Dynarmic::A64 {
 namespace {
@@ -219,9 +220,12 @@ bool ScalarFPConvertWithRound(TranslatorVisitor& v, Imm<4> immh, Imm<3> immb, Ve
         return v.ReservedValue();
     }
 
-    // TODO: We currently don't handle FP16, so bail like the ARM reference manual allows.
     if ((immh_value & 0b1110) == 0b0010) {
-        return v.ReservedValue();
+        const u8 half_fbits = static_cast<u8>(32 - concatenate(immh, immb).ZeroExtend());
+        const IR::U128 half_operand = v.ir.ZeroExtendToQuad(v.V_scalar(16, Vn));
+        const IR::U128 half_result = ConvertFixedHalf(v, false, half_operand, half_fbits, sign == Signedness::Signed, direction == FloatConversionDirection::FixedToFloat);
+        v.V_scalar(16, Vd, v.ir.VectorGetElement(16, half_result, 0));
+        return true;
     }
 
     const size_t esize = (immh_value & 0b1000) != 0 ? 64 : 32;

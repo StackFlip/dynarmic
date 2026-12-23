@@ -7,6 +7,7 @@
 
 #include "dynarmic/common/fp/rounding_mode.h"
 #include "dynarmic/frontend/A64/translate/impl/impl.h"
+#include "dynarmic/frontend/A64/translate/impl/simd_fp16.h"
 
 namespace Dynarmic::A64 {
 namespace {
@@ -194,7 +195,7 @@ bool ConvertFloat(TranslatorVisitor& v, bool Q, Imm<4> immh, Imm<3> immb, Vec Vn
         return v.DecodeError();
     }
 
-    if (immh == 0b0001 || immh == 0b0010 || immh == 0b0011) {
+    if (immh == 0b0001) {
         return v.ReservedValue();
     }
 
@@ -208,6 +209,11 @@ bool ConvertFloat(TranslatorVisitor& v, bool Q, Imm<4> immh, Imm<3> immb, Vec Vn
     const u8 fbits = static_cast<u8>(esize * 2) - concatenate(immh, immb).ZeroExtend<u8>();
 
     const IR::U128 operand = v.V(datasize, Vn);
+    if (esize == 16) {
+        const bool is_signed = signedness == Signedness::Signed;
+        v.V(datasize, Vd, ConvertFixedHalf(v, Q, operand, fbits, is_signed, direction == FloatConversionDirection::FixedToFloat));
+        return true;
+    }
     const IR::U128 result = [&] {
         switch (direction) {
         case FloatConversionDirection::FixedToFloat:

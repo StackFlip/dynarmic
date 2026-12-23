@@ -5,17 +5,22 @@
 
 #include "dynarmic/common/fp/rounding_mode.h"
 #include "dynarmic/frontend/A64/translate/impl/impl.h"
+#include "dynarmic/frontend/A64/translate/impl/simd_fp16.h"
 
 namespace Dynarmic::A64 {
 
 bool TranslatorVisitor::SCVTF_float_int(bool sf, Imm<2> type, Reg Rn, Vec Vd) {
     const size_t intsize = sf ? 64 : 32;
     const auto fltsize = FPGetDataSize(type);
-    if (!fltsize || *fltsize == 16) {
+    if (!fltsize) {
         return UnallocatedEncoding();
     }
 
     const IR::U32U64 intval = X(intsize, Rn);
+    if (*fltsize == 16) {
+        V_scalar(16, Vd, FixedToHalfScalar(*this, intval, 0, true));
+        return true;
+    }
     IR::U32U64 fltval;
 
     if (*fltsize == 32) {
@@ -34,11 +39,15 @@ bool TranslatorVisitor::SCVTF_float_int(bool sf, Imm<2> type, Reg Rn, Vec Vd) {
 bool TranslatorVisitor::UCVTF_float_int(bool sf, Imm<2> type, Reg Rn, Vec Vd) {
     const size_t intsize = sf ? 64 : 32;
     const auto fltsize = FPGetDataSize(type);
-    if (!fltsize || *fltsize == 16) {
+    if (!fltsize) {
         return UnallocatedEncoding();
     }
 
     const IR::U32U64 intval = X(intsize, Rn);
+    if (*fltsize == 16) {
+        V_scalar(16, Vd, FixedToHalfScalar(*this, intval, 0, false));
+        return true;
+    }
     IR::U32U64 fltval;
 
     if (*fltsize == 32) {
