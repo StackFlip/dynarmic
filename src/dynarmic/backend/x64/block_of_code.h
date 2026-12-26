@@ -35,6 +35,7 @@ struct RunCodeCallbacks {
     bool enable_cycle_counting;
     // x86Sim Perf 14: emitted where RunCode returns to its caller (stores pinned guest registers)
     std::function<void(BlockOfCode&)> exit_hook;
+    bool host_call_stack = false;  // x86Sim: guest calls are host calls (A64EmitX64::EmitCallTerminal)
 };
 
 /// x86Sim: the next BlockOfCode is placed at this address when that range is free (shared AOT image).
@@ -55,7 +56,8 @@ HostFeature GetHostFeatures();
 
 class BlockOfCode final : public Xbyak::CodeGenerator {
 public:
-    BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp);
+    BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp,
+                size_t image_area_size = 0);
     BlockOfCode(const BlockOfCode&) = delete;
     ~BlockOfCode();
 
@@ -82,10 +84,47 @@ public:
     void ReturnFromRunCode(bool mxcsr_already_exited = false);
     /// Code emitter: Returns to dispatcher, forces return to host
     void ForceReturnFromRunCode(bool mxcsr_already_exited = false);
+    /// x86Sim, with host_call_stack: the bytes GenRunCode keeps between rsp and the StackLayout: the outer run's stack base,
+    /// a pad, and an entry no return matches.
+    static constexpr size_t kCallStackHeader = 32;
+    static constexpr size_t kCallStackBytes = 64 * 1024;
+    /// x86Sim: goes on in the page for rarely run code, which has room for bytes; the hot code goes on after EndCold. The
+    /// pages lie between the hot ones: both have to stay in a jump's reach, and an image keeps them together.
+    void BeginCold(size_t bytes);
+    void EndCold();
+    /// Forgets the page in use (the code pointer moved away from it).
+    void ResetCold() { cold_cur = cold_end = nullptr; }
+
+    /// jcc / cmovcc of an x86 condition code (0-15)
+    void JCC(int cc, const Xbyak::Label& label, LabelType type = T_AUTO) {
+        using J = void (BlockOfCode::*)(const Xbyak::Label&, LabelType);
+        using X = BlockOfCode;
+        static constexpr J j[16] = {&X::jo, &X::jno, &X::jb, &X::jae, &X::je, &X::jne, &X::jbe, &X::ja, &X::js, &X::jns, &X::jp, &X::jnp, &X::jl, &X::jge, &X::jle, &X::jg};
+        (this->*j[cc])(label, type);
+    }
+    void CMOVCC(int cc, const Xbyak::Reg& to, const Xbyak::Operand& from) {
+        using C = void (BlockOfCode::*)(const Xbyak::Reg&, const Xbyak::Operand&);
+        using X = BlockOfCode;
+        static constexpr C c[16] = {&X::cmovo, &X::cmovno, &X::cmovb, &X::cmovae, &X::cmove, &X::cmovne, &X::cmovbe, &X::cmova, &X::cmovs, &X::cmovns, &X::cmovp, &X::cmovnp, &X::cmovl, &X::cmovge, &X::cmovle, &X::cmovg};
+        (this->*c[cc])(to, from);
+    }
+
+    bool HostCallStack() const { return cb.host_call_stack; }
+    /// Forgets the guest calls pushed so far.
+    void ResetCallStack() { mov(rsp, qword[r15 + jsi.offsetof_call_stack_base]); }
+
     /// Code emitter: Makes guest MXCSR the current MXCSR
     void SwitchMxcsrOnEntry();
     /// Code emitter: Makes saved host MXCSR the current MXCSR
     void SwitchMxcsrOnExit();
+    /// Code emitter: Inside a run of translated code, saves guest MXCSR and makes the host's the current one, for a
+    /// call of host code that returns (unlike SwitchMxcsrOnExit, the guest calls pushed so far stay). Host code must
+    /// not run with the guest's rounding and flush-to-zero modes, nor leave its exception flags in the guest's FPSR.
+    /// @param pushed bytes pushed on the stack since the block or dispatcher was entered
+    /// @note clobbers rax
+    void SwitchToHostMxcsr(u32 pushed = 0);
+    /// Code emitter: The way back from SwitchToHostMxcsr
+    void SwitchToGuestMxcsr();
     /// Code emitter: Enter standard ASIMD MXCSR region
     void EnterStandardASIMD();
     /// Code emitter: Leave standard ASIMD MXCSR region
@@ -95,7 +134,8 @@ public:
     void UpdateTicks();
     /// Code emitter: Performs a block lookup based on current state
     /// @note this clobbers ABI caller-save registers
-    void LookupBlock();
+    /// @param pushed bytes the caller has pushed on the stack
+    void LookupBlock(u32 pushed = 0);
 
     /// Code emitter: Load required flags for conditional cond from rax into host rflags
     void LoadRequiredFlagsForCondFromRax(IR::Cond cond);
@@ -116,7 +156,9 @@ public:
             *call_flag = true;
         }
 
-        if (distance >= 0x0000000080000000ULL && distance < 0xFFFFFFFF80000000ULL) {
+        // In the prelude always the longer form: its layout must not depend on how far the host library is, or another
+        // process could not use the blocks saved by this one.
+        if (!prelude_complete || (distance >= 0x0000000080000000ULL && distance < 0xFFFFFFFF80000000ULL)) {
             // Far call
             mov(rax, address);
             call(rax);
@@ -164,6 +206,11 @@ public:
     CodePtr GetCodeBegin() const;
     size_t GetTotalCodeSize() const;
 
+    /// x86Sim: address space right behind a code cache that has no fixed address, mapped (and freed) with it, zeroed: for the
+    /// dispatch tables, whose entries can only name code below them. nullptr: the code cache has a fixed address.
+    static constexpr size_t kRoomAfterCode = 17 << 20;
+    void* RoomAfterCode() const;
+
     /// x86Sim: the main code region (prelude, constant pool, AOT image, live code) whichever region is current.
     /// Shadows Xbyak's getCode(), which follows the current region (top_).
     const u8* getCode() const { return main_top; }
@@ -179,7 +226,18 @@ public:
     size_t OverflowUsed() const;
     const u8* OverflowBase() const { return overflow_top; }
     /// x86Sim: end of the code written in the main region (getCurr() until the switch to the overflow region)
-    const u8* MainCodeEnd() const { return in_overflow ? main_end : getCurr<const u8*>(); }
+    const u8* MainCodeEnd() const { return in_overflow || in_image ? main_end : getCurr<const u8*>(); }
+    /// Image area (UserConfig::image_area_size): reserved directly below the main region, at the same distance from
+    /// the prelude in every process, for regions of translations at fixed offsets (Jit::LoadImageRegion). Null when
+    /// none was asked for or the range below the main region was taken.
+    u8* ImageAreaBase() const { return image_top; }
+    size_t ImageAreaSize() const { return image_size; }
+    bool InImageArea(const void* p) const {
+        const u8* q = static_cast<const u8*>(p);
+        return image_top && q >= image_top && q < image_top + image_size;
+    }
+    /// While code is emitted into the image area, SpaceRemaining() counts up to this end.
+    void SetImageLimit(const u8* limit) { image_limit = limit; }
     /// x86Sim: whether a rel32 jump at `from` can reach `to`
     static bool InRel32Reach(const void* from, const void* to) {
         const s64 d = reinterpret_cast<s64>(to) - reinterpret_cast<s64>(from);
@@ -191,6 +249,7 @@ public:
     size_t GetConstantPoolUsedBytes() const { return constant_pool.UsedBytes(); }
     size_t GetConstantPoolTotalBytes() const { return constant_pool.TotalBytes(); }
     void RestoreConstantPool(const u8* data, size_t used_bytes) { constant_pool.Restore(data, used_bytes); }
+    ConstantPool& GetConstantPool() { return constant_pool; }
     void SetConstantPoolInsertionOffset(size_t bytes) { constant_pool.SetInsertionOffset(bytes); }
 
     const void* GetReturnFromRunCodeAddress() const {
@@ -248,6 +307,7 @@ private:
 
     // x86Sim: regions (Xbyak's top_ / maxSize_ follow the current one; SetCodePtr selects by address)
     void SelectRegion(bool overflow);
+    void SelectImageArea();
     u8* main_top = nullptr;
     size_t main_max = 0;
     u8* overflow_top = nullptr;
@@ -255,8 +315,15 @@ private:
     bool overflow_ready = false;  // made executable (SwitchToOverflow)
     bool in_overflow = false;
     const u8* main_end = nullptr;
+    const u8* cold_cur = nullptr;  // BeginCold
+    const u8* cold_end = nullptr;
+    const u8* hot_cur = nullptr;
     const u8* slab_lo = nullptr;  // the overflow slab in use
     const u8* slab_hi = nullptr;
+    u8* image_top = nullptr;
+    size_t image_size = 0;
+    const u8* image_limit = nullptr;
+    bool in_image = false;
 
 #ifdef _WIN32
     size_t committed_size = 0;

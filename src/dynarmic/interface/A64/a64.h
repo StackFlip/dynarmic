@@ -8,9 +8,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "dynarmic/interface/A64/config.h"
@@ -40,6 +42,10 @@ public:
         std::uint64_t fastmem_faults = 0, checked_retranslations = 0;
         /// x86Sim: interpreted (UserConfig::interpret_threshold): blocks run, guest instructions run, PCs sent to translation
         std::uint64_t interp_blocks = 0, interp_insns = 0, interp_unsupported = 0;
+        /// x86Sim (X86SIM_A64_PROFILE only): of translate_ns, the translating threads' CPU time, and the time spent
+        /// waiting for the shared lock before emitting (translate_ns is wall time: a thread preempted while
+        /// translating counts too)
+        std::uint64_t translate_cpu_ns = 0, translate_lock_ns = 0;
     };
     static SharedStats GetSharedStats(const SharedCode& shared);
     /// x86Sim (X86SIM_A64_BLOCKCOUNT=1): how often the translated blocks ran, as a histogram line (empty when off)
@@ -53,6 +59,24 @@ public:
     /// another thread translated would wait for it forever.
     static void LockShared(SharedCode& shared);
     static void UnlockShared(SharedCode& shared);
+    /// Invalidates the translations of guest code in [start_address, start_address + length) for every Jit on the
+    /// shared cache, like InvalidateCacheRange on one of them. The blocks are unlinked at once; a Jit executing one
+    /// finishes it.
+    static void InvalidateCacheRange(SharedCode& shared, std::uint64_t start_address, std::size_t length);
+    /// Bytes of the shared code cache not yet used.
+    static std::size_t SpaceRemaining(SharedCode& shared);
+    /// Drops every translation of the shared cache and emits new code from the start of the cache again. Shared code
+    /// is otherwise never freed (see UserConfig::code_cache_low_water). The caller guarantees that no Jit on the
+    /// shared cache runs, or is inside a callback, until this returns.
+    static void ResetCode(SharedCode& shared);
+    /// x86sim-retail: in a child forked with the translation lock held (LockShared in a pthread_atfork prepare
+    /// handler): the lock as new. Unlocking it there fails (a recursive mutex checks its owner, whose thread id the
+    /// child does not have), and the child would wait for it at its first translation.
+    static void ResetSharedLockInChild(SharedCode& shared);
+    /// x86sim-retail: drops every block this process translated itself (not the AOT image's) and gives their memory back
+    /// (code pages, records, the fast dispatch table). No thread may be running translated code: the caller holds them
+    /// out of Run. Returns the code bytes released.
+    static std::size_t DropLiveTranslations(SharedCode& shared);
     /// x86Sim Speed 31: descriptors of the blocks this process translated itself (not the image's), persistable ones
     /// with a guest PC in [lo, hi) (training feedback from processes that run on the AOT image).
     static std::vector<std::uint64_t> GetDynamicDescriptors(SharedCode& shared, std::uint64_t lo, std::uint64_t hi);
@@ -66,6 +90,57 @@ public:
     static std::size_t SavePersistentCache(SharedCode& shared, const std::string& path,
                                            const std::uint8_t cache_uuid[16], std::uint64_t build_id,
                                            std::uint64_t cache_lo, std::uint64_t cache_hi);
+    /// Image cache: translations of guest code that comes from files, reused by later processes. ranges are sorted,
+    /// disjoint [lo, hi) guest address ranges; the persistable blocks with a guest PC in one of them are written to f
+    /// at its current position (blocks loaded by LoadImageCache that were neither activated nor invalidated
+    /// included). The file holds key and build_id and is only loaded with the same ones, by a Jit with the same
+    /// configuration and host CPU features. Returns the bytes written, 0 when nothing was written.
+    static std::size_t SaveImageCache(SharedCode& shared, std::FILE* f, const std::uint8_t key[16], std::uint64_t build_id,
+                                      const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
+    /// Loads a file written by SaveImageCache into a shared cache that has not translated anything yet. None of the
+    /// loaded blocks runs before ActivateCachedRange covers its guest code. Returns the blocks loaded, 0 when the file
+    /// does not fit (other key, build or configuration, damaged), in which case the cache is unchanged.
+    static std::size_t LoadImageCache(SharedCode& shared, const std::uint8_t* data, std::size_t size,
+                                      const std::uint8_t key[16], std::uint64_t build_id);
+    /// Makes the loaded blocks whose guest code lies in [lo, hi) available: each is used, instead of a translation,
+    /// when its location is first looked up. The caller guarantees that this memory holds the same code as when the
+    /// file was saved. Returns the blocks made available. Invalidating memory withdraws the available blocks in it;
+    /// loaded blocks not made available yet are not affected (they are not in use): the caller drops them with
+    /// DiscardCachedRange when other code takes the place of the code they were made from.
+    static std::size_t ActivateCachedRange(SharedCode& shared, std::uint64_t lo, std::uint64_t hi);
+    /// Drops the loaded blocks whose guest code overlaps [lo, hi) and that are not in use yet: they are neither used
+    /// nor saved any more.
+    static void DiscardCachedRange(SharedCode& shared, std::uint64_t lo, std::uint64_t hi);
+    /// Image regions (UserConfig::image_area_size): translations made into a region at a fixed offset of the image area,
+    /// with their constants in a slice of the constant pool, are saved on their own and can be loaded by any process
+    /// with the same prelude layout, at any time and next to other regions (one per guest library, say).
+    /// The image area's size, and the byte range of the constant pool open to slices (0, 0, 0: no image area).
+    static void ImageAreaLayout(SharedCode& shared, std::uint64_t& area_size, std::uint64_t& pool_slice_begin, std::uint64_t& pool_end);
+    /// Emits the following translations (Pretranslate, PretranslateCollect) into [region_off, region_off + region_size)
+    /// of the image area, with new constants in [pool_off, pool_off + pool_size) of the pool. Drops every translation
+    /// the cache has. Only for a builder whose Jits do not run. False when the ranges do not fit.
+    static bool BeginImageRegion(SharedCode& shared, std::uint64_t region_off, std::uint64_t region_size,
+                                 std::uint64_t pool_off, std::uint64_t pool_size);
+    /// Bytes of the region in use (and of its pool slice, when pool_used is given).
+    static std::uint64_t ImageRegionUsed(SharedCode& shared, std::uint64_t* pool_used = nullptr);
+    /// Writes the region's persistable blocks to f, at its current position, which must be a multiple of the page size
+    /// (with key and build_id, checked on load). Returns the bytes written.
+    static std::size_t SaveImageRegion(SharedCode& shared, std::FILE* f, const std::uint8_t key[16], std::uint64_t build_id);
+    /// Back to the cache's own code; the region's translations are dropped.
+    static void EndImageRegion(SharedCode& shared);
+    /// Loads the region file open as fd (from offset, a multiple of the page size, on) into its place in the image area while Jits on the cache may run: its code is
+    /// mapped from the file (read as it runs; the file must not change while it is mapped: replace it with a new one)
+    /// and its tables are used where they are mapped. Its blocks are used like those of LoadImageCache, once
+    /// ActivateCachedRange covers their guest code. fd may be closed afterwards. Returns the blocks loaded, 0 when the
+    /// file does not fit (other key, build, configuration or prelude layout, damaged, or its place, pool slice or guest
+    /// code taken by another region). The file's tables are trusted as far as its header allows: only load files of a
+    /// trusted origin.
+    static std::size_t LoadImageRegion(SharedCode& shared, int fd, std::uint64_t offset, const std::uint8_t key[16], std::uint64_t build_id);
+    /// Persistable blocks translated since the shared cache was created, loaded or reset.
+    static std::uint64_t ImageCacheGrowth(SharedCode& shared);
+    /// Of the blocks SaveImageCache would save for these ranges, those translated since the cache was last loaded or saved
+    /// (or created). Code outside of every range, as that of a trampoline, is translated by each process again.
+    static std::uint64_t ImageCacheGrowth(SharedCode& shared, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
     /// x86Sim: the host CPU features emitted code may use (Backend::X64::HostFeature bits). Code saved under one
     /// set is not safe to load under another: a persistent cache's key holds them.
     static std::uint64_t HostFeatures();

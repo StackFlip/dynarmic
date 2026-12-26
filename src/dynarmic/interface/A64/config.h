@@ -10,7 +10,9 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <utility>
 
+#include "dynarmic/interface/halt_reason.h"
 #include "dynarmic/interface/optimization_flags.h"
 
 namespace Dynarmic {
@@ -309,6 +311,19 @@ struct UserConfig {
     /// callbacks.
     bool recompile_on_exclusive_fastmem_failure = true;
 
+    /// Determines if LSE atomics (LDADD, SWP, CAS and the like) access fastmem_pointer inline. These inline accesses
+    /// have no fallback: a host fault on one is not recovered. If false, they call MemoryAtomicCompareExchange, so an
+    /// atomic on an unmapped or read-only address reports a memory abort like any other access.
+    /// This is only used if fastmem_pointer is set.
+    bool fastmem_atomics = true;
+
+    /// With fastmem_atomics and check_halt_on_memory_access: an inline atomic that faults on the host is restarted
+    /// instead of crashing. Its guest instruction is marked to call MemoryAtomicCompareExchange from then on, its block
+    /// is invalidated, and the CPU returns to the dispatcher with the PC at that instruction (the guest state is exact
+    /// at every memory access in this configuration), so the access is done again through the callback, which decides
+    /// whether it faults. Ignored without check_halt_on_memory_access.
+    bool recompile_on_atomic_fastmem_failure = false;
+
     /// This option relates to translation. Generally when we run into an unpredictable
     /// instruction the ExceptionRaised callback is called. If this is true, we define
     /// definite behaviour for some unpredictable instructions.
@@ -331,11 +346,23 @@ struct UserConfig {
     // Maximum size is limited by the maximum length of a x86_64 / arm64 jump.
     size_t code_cache_size = 128 * 1024 * 1024;  // bytes
 
+    /// Shared translations: address space reserved directly below the code cache for regions of translations that are
+    /// saved and loaded at fixed offsets (Jit::BeginImageRegion, Jit::LoadImageRegion), at the same distance from
+    /// the prelude in every process. 0: none. The cache's constant pool then keeps its upper half for the regions'
+    /// constants. At most 1 GiB, so that every region reaches the whole cache with 32-bit displacements.
+    size_t image_area_size = 0;
+
     /// x86Sim: the translation cache is shared by several Jits (one per thread) through Jit::MakeSharedCode.
     /// Emitted code then takes tpidr_el0/tpidrro_el0 and the exclusive monitor slot (processor_id) from the running
     /// Jit's state, the fast dispatch table and block links are updated with atomic stores, and code is never freed
     /// while the process runs (invalidation only unlinks blocks). callbacks must not depend on which Jit runs.
     bool shared_translations = false;
+
+    /// With shared_translations: when a translation leaves less than this many bytes of the code cache free, the Jit
+    /// that made it halts with code_cache_low_halt, so that the embedder can stop every Jit on the cache and call
+    /// Jit::ResetCode before the cache is full. 0: never.
+    std::size_t code_cache_low_water = 0;
+    HaltReason code_cache_low_halt = HaltReason::UserDefined8;
 
     /// x86Sim: an "svc; ret" thunk block skips PushRSB and ends in FastDispatchHint (not PopRSBHint, which is
     /// ReturnFromRunCode with RSB off), so the ret block runs without leaving Run(). Frontend only.
@@ -343,6 +370,8 @@ struct UserConfig {
 
     /// x86Sim: conditional branches become side exits, up to this many per block (A64::TranslationOptions::max_side_exits)
     std::size_t max_side_exits = 0;
+    /// Side exits only for branches to a later address than the block's start (A64::TranslationOptions)
+    bool side_exits_forward_only = false;
 
     /// x86Sim: tiered translation: a block runs in the interpreter (backend/x64/a64_interp.h) its first this many
     /// times and is translated after that (0: always translated)
@@ -361,14 +390,38 @@ struct UserConfig {
     /// Stored to / loaded from the JitState around everything that reads guest registers from C++ (svc, exceptions,
     /// the interpreter, memory fallbacks, every exit to the dispatcher's caller) and loaded on RunCode entry.
     std::array<std::int8_t, 4> pinned_regs{-1, -1, -1, -1};
+    /// When false, the memory callbacks (MemoryRead*, MemoryWrite*, MemoryWriteExclusive*) promise not to read or
+    /// write guest registers (GetRegister/SetRegister and the like), so the fastmem fallbacks do not store the
+    /// pinned registers to the JitState before them and load them after: fewer instructions on every fallback and a
+    /// smaller prelude (a store and a load per pinned register in each of several thousand fallback thunks). A
+    /// callback that stops execution (HaltExecution) still sees the right state once Run() returns.
+    bool memory_callbacks_access_registers = true;
+
+    /// x86Sim: indirect calls, and returns of functions that restore a frame, leave NZCV undefined (the procedure call
+    /// standard), so a compare before one need not store it. With shared_translations.
+    bool flags_undefined_across_calls = true;
+
+    /// Whether a compare may leave the guest's NZCV as it was when the guest code after the block (as far as it is looked at)
+    /// does not read it. Off: NZCV is right at the end of every block, and nothing is assumed about how code uses it: a block
+    /// only leaves out what it overwrites itself. With shared_translations.
+    /// On: MemoryReadCode is also called while the lock of the shared translations is held, so it must not wait for a thread
+    /// that invalidates translations.
+    bool flags_look_ahead = true;
+
+    /// x86Sim: guest code, [first, second), that was checked for functions that branch on a compare and return its flags to a
+    /// caller that reads them: it has none. There a compare before such a ret need not store NZCV either. Other code may have
+    /// them (Dart's identity stub).
+    std::array<std::pair<std::uint64_t, std::uint64_t>, 3> no_flags_returned{};
 
     /// x86Sim Perf 9: when false, a LinkBlock to a higher PC than its block's start does not check halt_reason (the
     /// backward links of every cycle still do).
     bool halt_check_all_links = false;
 
-    /// When true, indirect branches and returns check halt_reason before they dispatch without leaving Run().
-    /// Otherwise a loop made only of indirect branches does not see HaltExecution.
-    bool halt_check_indirect = false;
+    /// When true, an indirect branch that would continue in translated code through the return stack buffer or the
+    /// fast dispatcher (PopRSBHint, FastDispatchHint) first checks the halt reason and leaves Run() if it is set.
+    /// Without it, a guest loop made only of indirect branches (for example a threaded-code interpreter) never sees
+    /// HaltExecution while ReturnStackBuffer or FastDispatch is enabled.
+    bool check_halt_on_indirect_branch = false;
 
     /// x86Sim: when non-zero, the block at this guest PC is emitted as a hand-written x86 objc_msgSend
     /// cache probe (no A64 translate, no CallSVC). Hits FastDispatch to the IMP; misses go to uncached.

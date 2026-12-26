@@ -111,6 +111,9 @@ namespace {
 constexpr size_t CONSTANT_POOL_SIZE = 2 * 1024 * 1024;
 constexpr size_t PRELUDE_COMMIT_SIZE = 16 * 1024 * 1024;
 
+// The image area the BlockOfCode being constructed by this thread wants below its code cache
+thread_local size_t next_image_area_size = 0;
+
 class CustomXbyakAllocator : public Xbyak::Allocator {
 public:
 #ifdef _WIN32
@@ -153,14 +156,29 @@ public:
         if (const u64 hint = g_next_code_cache_address.exchange(0)) {
             p = mmap(reinterpret_cast<void*>(hint - DYNARMIC_PAGE_SIZE), size, PROT_READ | PROT_WRITE, mode | MAP_FIXED_NOREPLACE, -1, 0);
         }
+        size_t room = 0;
         if (p == MAP_FAILED) {
-            p = mmap(nullptr, size, PROT_READ | PROT_WRITE, mode, -1, 0);
+            room = BlockOfCode::kRoomAfterCode;
+            size += room;
+            // Where the image area fits below: the whole range is looked for, and its lower part left free for the
+            // constructor, which maps the area there.
+            if (const size_t below = next_image_area_size) {
+                p = mmap(nullptr, below + size, PROT_NONE, mode | MAP_NORESERVE, -1, 0);
+                if (p != MAP_FAILED) {
+                    munmap(p, below);
+                    p = mmap(static_cast<uint8_t*>(p) + below, size, PROT_READ | PROT_WRITE, mode | MAP_FIXED, -1, 0);
+                }
+            }
+            if (p == MAP_FAILED) {
+                p = mmap(nullptr, size, PROT_READ | PROT_WRITE, mode, -1, 0);
+            }
         }
         if (p == MAP_FAILED) {
             throw Xbyak::Error(Xbyak::ERR_CANT_ALLOC);
         }
         NameVma(p, size, "a64:codecache");
         std::memcpy(p, &size, sizeof(size_t));
+        std::memcpy(static_cast<uint8_t*>(p) + sizeof(size_t), &room, sizeof(size_t));
         return static_cast<uint8_t*>(p) + DYNARMIC_PAGE_SIZE;
     }
 
@@ -287,8 +305,9 @@ bool IsUnderRosetta() {
 
 }  // anonymous namespace
 
-BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp)
-        : Xbyak::CodeGenerator(total_code_size, nullptr, &s_allocator)
+BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp,
+                         size_t image_area_size)
+        : Xbyak::CodeGenerator((next_image_area_size = image_area_size & ~size_t(0xFFF), total_code_size), nullptr, &s_allocator)
         , cb(std::move(cb))
         , jsi(jsi)
         , main_top(top_)
@@ -316,10 +335,38 @@ BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_cod
         NameVma(p, ov_bytes, "a64:codecache-overflow");
         break;
     }
+    // The image area ends at the allocator's size page below the main region, so its distance from the prelude is the
+    // same in every process. Address space only (no commit until a region is written); executable like the cache.
+    if (const size_t bytes = image_area_size & ~size_t(0xFFF)) {
+        u8* const end = main_top - 4096;
+        void* p = mmap(end - bytes, bytes, PROT_READ | PROT_WRITE | PROT_EXEC,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+        if (p != MAP_FAILED && (p != end - bytes || !InRel32Reach(p, main_top + PRELUDE_COMMIT_SIZE + CONSTANT_POOL_SIZE) ||
+                                !InRel32Reach(p, main_top + main_max))) {
+            munmap(p, bytes);
+            p = MAP_FAILED;
+        }
+        if (p != MAP_FAILED) {
+            image_top = static_cast<u8*>(p);
+            image_size = bytes;
+            image_limit = image_top + image_size;
+            NameVma(p, bytes, "a64:codecache-image");
+        }
+    }
 #endif
     EnableWriting();
     EnsureMemoryCommitted(PRELUDE_COMMIT_SIZE);
     GenRunCode(rcp);
+}
+
+void* BlockOfCode::RoomAfterCode() const {
+#ifdef _WIN32
+    return nullptr;
+#else
+    size_t room;
+    std::memcpy(&room, main_top - 4096 + sizeof(size_t), sizeof(size_t));  // see CustomXbyakAllocator
+    return room ? main_top + main_max : nullptr;
+#endif
 }
 
 BlockOfCode::~BlockOfCode() {
@@ -328,10 +375,32 @@ BlockOfCode::~BlockOfCode() {
     if (overflow_top) {
         munmap(overflow_top, overflow_size);
     }
+    if (image_top) {
+        munmap(image_top, image_size);
+    }
 #endif
 }
 
+void BlockOfCode::SelectImageArea() {
+    if (in_image) {
+        return;
+    }
+    if (!in_overflow) {
+        main_end = getCurr<const u8*>();
+    }
+    SelectRegion(false);
+    top_ = image_top;
+    maxSize_ = image_size;
+    in_image = true;
+}
+
 void BlockOfCode::SelectRegion(bool overflow) {
+    if (in_image) {
+        in_image = false;
+        top_ = main_top;
+        maxSize_ = main_max;
+        in_overflow = false;
+    }
     if (overflow == in_overflow) {
         return;
     }
@@ -385,7 +454,10 @@ size_t BlockOfCode::OverflowUsed() const {
 
 void BlockOfCode::PreludeComplete() {
     prelude_complete = true;
+    // The distance of a link from here tells its alignment (LoadImageCache)
+    align(64);
     code_begin = getCurr();
+    constant_pool.MarkPrelude();
     ClearCache();
     DisableWriting();
 }
@@ -410,14 +482,38 @@ void BlockOfCode::DisableWriting() {
 #endif
 }
 
+void BlockOfCode::BeginCold(size_t bytes) {
+    constexpr size_t kColdPage = 4096;
+    hot_cur = getCurr<const u8*>();
+    // A page further away is not used again: a saved image keeps a link's distance to its stub in 24 bits (after much code
+    // with no rarely run parts, or a switch to the overflow region or back)
+    const s64 far = reinterpret_cast<s64>(hot_cur) - reinterpret_cast<s64>(cold_cur);
+    if (!cold_cur || cold_cur + bytes > cold_end || far >= (s64{1} << 22) || far <= -(s64{1} << 22)) {
+        cold_cur = hot_cur;
+        cold_end = cold_cur + std::max(kColdPage, bytes);
+        hot_cur = cold_end;
+    }
+    SetCodePtr(cold_cur);
+}
+
+void BlockOfCode::EndCold() {
+    cold_cur = getCurr<const u8*>();
+    ASSERT(cold_cur <= cold_end);
+    SetCodePtr(hot_cur);
+}
+
 void BlockOfCode::ClearCache() {
     ASSERT(prelude_complete);
+    ResetCold();
     SetCodePtr(code_begin);
 }
 
 size_t BlockOfCode::SpaceRemaining() const {
     ASSERT(prelude_complete);
     const u8* current_ptr = getCurr<const u8*>();
+    if (in_image) {
+        return current_ptr < image_limit ? static_cast<size_t>(image_limit - current_ptr) : 0;
+    }
     if (in_overflow) {  // x86Sim: the current slab
         return current_ptr < slab_hi ? static_cast<size_t>(slab_hi - current_ptr) : 0;
     }
@@ -486,6 +582,15 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     }
 
     rcp(*this);
+    if (cb.host_call_stack) {
+        push(qword[r15 + jsi.offsetof_call_stack_base]);
+        push(0);
+        push(-1);  // no guest PC
+        push(0);
+        mov(qword[r15 + jsi.offsetof_call_stack_base], rsp);
+        lea(rax, ptr[rsp - static_cast<u32>(kCallStackBytes)]);
+        xchg(qword[r15 + jsi.offsetof_call_stack_limit], rax);  // before the look at halt_reason: see HaltExecution
+    }
 
     cmp(dword[r15 + jsi.offsetof_halt_reason], 0);
     jne(return_to_caller_mxcsr_already_exited, T_NEAR);
@@ -509,6 +614,15 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     }
 
     rcp(*this);
+    if (cb.host_call_stack) {
+        push(qword[r15 + jsi.offsetof_call_stack_base]);
+        push(0);
+        push(-1);  // no guest PC
+        push(0);
+        mov(qword[r15 + jsi.offsetof_call_stack_base], rsp);
+        lea(rax, ptr[rsp - static_cast<u32>(kCallStackBytes)]);
+        xchg(qword[r15 + jsi.offsetof_call_stack_limit], rax);  // before the look at halt_reason: see HaltExecution
+    }
 
     cmp(dword[r15 + jsi.offsetof_halt_reason], 0);
     jne(return_to_caller_mxcsr_already_exited, T_NEAR);
@@ -524,25 +638,25 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     return_from_run_code[0] = getCurr<const void*>();
 
     cmp(dword[r15 + jsi.offsetof_halt_reason], 0);
-    jne(return_to_caller);
+    jne(return_to_caller, T_NEAR);
     if (cb.enable_cycle_counting) {
         cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
-        jng(return_to_caller);
+        jng(return_to_caller, T_NEAR);
     }
-    cb.LookupBlock->EmitCall(*this);
+    LookupBlock();
     jmp(ABI_RETURN);
 
     align();
     return_from_run_code[MXCSR_ALREADY_EXITED] = getCurr<const void*>();
 
     cmp(dword[r15 + jsi.offsetof_halt_reason], 0);
-    jne(return_to_caller_mxcsr_already_exited);
+    jne(return_to_caller_mxcsr_already_exited, T_NEAR);
     if (cb.enable_cycle_counting) {
         cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
-        jng(return_to_caller_mxcsr_already_exited);
+        jng(return_to_caller_mxcsr_already_exited, T_NEAR);
     }
+    cb.LookupBlock->EmitCall(*this);  // still with the host's MXCSR
     SwitchMxcsrOnEntry();
-    cb.LookupBlock->EmitCall(*this);
     jmp(ABI_RETURN);
 
     align();
@@ -565,6 +679,13 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
         });
     }
 
+    if (cb.host_call_stack) {
+        mov(rax, qword[rsp + 24]);
+        mov(qword[r15 + jsi.offsetof_call_stack_base], rax);
+        sub(rax, static_cast<u32>(kCallStackBytes));
+        mov(qword[r15 + jsi.offsetof_call_stack_limit], rax);
+        add(rsp, static_cast<u32>(kCallStackHeader));
+    }
     xor_(eax, eax);
     lock();
     xchg(dword[r15 + jsi.offsetof_halt_reason], eax);
@@ -576,13 +697,31 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
 }
 
 void BlockOfCode::SwitchMxcsrOnEntry() {
-    stmxcsr(dword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, save_host_MXCSR)]);
+    stmxcsr(dword[rsp + (cb.host_call_stack ? kCallStackHeader : 0) + ABI_SHADOW_SPACE + offsetof(StackLayout, save_host_MXCSR)]);
     ldmxcsr(dword[r15 + jsi.offsetof_guest_MXCSR]);
 }
 
 void BlockOfCode::SwitchMxcsrOnExit() {
+    if (cb.host_call_stack) {
+        ResetCallStack();
+    }
     stmxcsr(dword[r15 + jsi.offsetof_guest_MXCSR]);
-    ldmxcsr(dword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, save_host_MXCSR)]);
+    ldmxcsr(dword[rsp + (cb.host_call_stack ? kCallStackHeader : 0) + ABI_SHADOW_SPACE + offsetof(StackLayout, save_host_MXCSR)]);
+}
+
+void BlockOfCode::SwitchToHostMxcsr(u32 pushed) {
+    stmxcsr(dword[r15 + jsi.offsetof_guest_MXCSR]);
+    if (cb.host_call_stack) {
+        // The stack pointer moves with the guest's calls; the saved value stays above the base of that stack.
+        mov(rax, qword[r15 + jsi.offsetof_call_stack_base]);
+        ldmxcsr(dword[rax + kCallStackHeader + ABI_SHADOW_SPACE + offsetof(StackLayout, save_host_MXCSR)]);
+    } else {
+        ldmxcsr(dword[rsp + pushed + ABI_SHADOW_SPACE + offsetof(StackLayout, save_host_MXCSR)]);
+    }
+}
+
+void BlockOfCode::SwitchToGuestMxcsr() {
+    ldmxcsr(dword[r15 + jsi.offsetof_guest_MXCSR]);
 }
 
 void BlockOfCode::EnterStandardASIMD() {
@@ -610,8 +749,10 @@ void BlockOfCode::UpdateTicks() {
     mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], ABI_RETURN);
 }
 
-void BlockOfCode::LookupBlock() {
+void BlockOfCode::LookupBlock(u32 pushed) {
+    SwitchToHostMxcsr(pushed);
     cb.LookupBlock->EmitCall(*this);
+    SwitchToGuestMxcsr();
 }
 
 void BlockOfCode::LoadRequiredFlagsForCondFromRax(IR::Cond cond) {
@@ -695,7 +836,11 @@ void* BlockOfCode::AllocateFromCodeSpace(size_t alloc_size, bool zero) {
 void BlockOfCode::SetCodePtr(CodePtr code_ptr) {
     // x86Sim: the region holding code_ptr becomes current (a patch site in the other region, then back)
     const u8* p = reinterpret_cast<const u8*>(code_ptr);
-    SelectRegion(overflow_ready && p >= overflow_top && p <= overflow_top + overflow_size);
+    if (image_top && p >= image_top && p <= image_top + image_size) {
+        SelectImageArea();
+    } else {
+        SelectRegion(overflow_ready && p >= overflow_top && p <= overflow_top + overflow_size);
+    }
     // The "size" defines where top_, the insertion point, is.
     size_t required_size = p - top_;
     setSize(required_size);
