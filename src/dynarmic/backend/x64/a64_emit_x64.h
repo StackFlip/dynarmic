@@ -220,6 +220,8 @@ protected:
     FallbackMap read_fallbacks;
     FallbackMap write_fallbacks;
     FallbackMap exclusive_write_fallbacks;
+    /// By the register of the address: reports the fault of an atomic read-modify-write, and changes no register.
+    FallbackMap atomic_fallbacks;
     void GenFastmemFallbacks();
 
     const void* terminal_handler_pop_rsb_hint;
@@ -298,6 +300,8 @@ protected:
     // Memory access helpers
     void EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
     void EmitAtomicCAS(A64EmitContext& ctx, IR::Inst* inst, size_t log2);
+    /// The access is the host instruction that starts at `access`.
+    void HandleAtomicFault(A64EmitContext& ctx, IR::Inst* inst, const void* access, const Xbyak::Reg64& vaddr);
     template<std::size_t bitsize, auto callback>
     void EmitMemoryRead(A64EmitContext& ctx, IR::Inst* inst);
     template<std::size_t bitsize, auto callback>

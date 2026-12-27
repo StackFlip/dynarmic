@@ -111,12 +111,19 @@ void A64EmitX64::GenMemory128Accessors() {
     PerfMapRegister(memory_exclusive_write_128, code.getCurr(), "a64_memory_exclusive_write_128");
 }
 
+/// A host atomic instruction faulted at vaddr. Reach the same memory through the callbacks, which stop the program at
+/// the fault that it has: a read fault where it cannot read, and otherwise a write fault.
+static void ReportAtomicFault(A64::UserCallbacks* cb, u64 vaddr) {
+    u8 value = cb->MemoryRead8(vaddr);
+    cb->MemoryAtomicCompareExchange(vaddr, sizeof(value), &value, &value);
+}
+
 void A64EmitX64::GenFastmemFallbacks() {
     for (auto* m : {&read_fallbacks, &write_fallbacks, &exclusive_write_fallbacks}) {
         m->reserve(2048);
     }
     SCOPE_EXIT {
-        for (auto* m : {&read_fallbacks, &write_fallbacks, &exclusive_write_fallbacks}) {
+        for (auto* m : {&read_fallbacks, &write_fallbacks, &exclusive_write_fallbacks, &atomic_fallbacks}) {
             m->shrink_to_fit();
         }
     };
@@ -139,6 +146,26 @@ void A64EmitX64::GenFastmemFallbacks() {
         {32, Devirtualize<&A64::UserCallbacks::MemoryWriteExclusive32>(conf.callbacks)},
         {64, Devirtualize<&A64::UserCallbacks::MemoryWriteExclusive64>(conf.callbacks)},
     }};
+
+    for (int vaddr_idx : idxes) {
+        if (vaddr_idx == 4 || vaddr_idx == 15) {
+            continue;
+        }
+        code.align();
+        auto& fallback = atomic_fallbacks[std::make_tuple(false, 0, vaddr_idx, 0)];
+        fallback = code.getCurr<void (*)()>();
+        ABI_PushCallerSaveRegistersAndAdjustStack(code);
+        if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
+            code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
+        }
+        code.mov(code.ABI_PARAM1, mcl::bit_cast<u64>(conf.callbacks));
+        EmitPinnedStore();
+        code.CallFunction(&ReportAtomicFault);
+        EmitPinnedLoad();
+        ABI_PopCallerSaveRegistersAndAdjustStack(code);
+        code.ret();
+        PerfMapRegister(fallback, code.getCurr(), "a64_atomic_fallback");
+    }
 
     for (bool ordered : {false, true}) {
         for (int vaddr_idx : idxes) {
@@ -578,6 +605,22 @@ void StripTag(BlockOfCode& code, const Xbyak::Reg64& vaddr) {
 
 }  // namespace
 
+void A64EmitX64::HandleAtomicFault(A64EmitContext& ctx, IR::Inst* inst, const void* access, const Xbyak::Reg64& vaddr) {
+    if (!conf.check_halt_on_memory_access) {
+        return;  // nothing would stop the program, and the instruction would fault again forever
+    }
+    const auto fallback = atomic_fallbacks.at(std::make_tuple(false, 0, vaddr.getIdx(), 0));
+    ctx.deferred_emits.emplace_back([=, this, &ctx] {
+        fastmem_patch_info.emplace(mcl::bit_cast<u64>(access), FastmemPatchInfo{
+            mcl::bit_cast<u64>(code.getCurr()),
+            mcl::bit_cast<u64>(fallback),
+        });
+        EmitCheckMemoryAbort(ctx, inst);
+        // The memory became accessible in the meantime. The faulting instruction has changed nothing yet.
+        code.jmp(access, code.T_NEAR);
+    });
+}
+
 void A64EmitX64::EmitA64AtomicRMW(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const u8 imm = args[3].GetImmediateU8();
@@ -597,6 +640,7 @@ void A64EmitX64::EmitA64AtomicRMW(A64EmitContext& ctx, IR::Inst* inst) {
         const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseScratchGpr(args[1]);
         StripTag(code, vaddr);
         const auto mem = SizedPtr(code, log2, FastmemBase(conf, vaddr));
+        HandleAtomicFault(ctx, inst, code.getCurr(), vaddr);
         if (op == 0) {
             code.lock();
             code.xadd(mem, SizedReg(value, log2));
@@ -623,6 +667,7 @@ void A64EmitX64::EmitA64AtomicRMW(A64EmitContext& ctx, IR::Inst* inst) {
     }
 
     const auto mem = SizedPtr(code, log2, FastmemBase(conf, vaddr));
+    HandleAtomicFault(ctx, inst, code.getCurr(), vaddr);
     switch (log2) {
     case 0: code.movzx(eax, mem); break;
     case 1: code.movzx(eax, mem); break;
@@ -650,6 +695,7 @@ void A64EmitX64::EmitA64AtomicRMW(A64EmitContext& ctx, IR::Inst* inst) {
         case 3: code.or_(tmp, operand); break;
         }
     }
+    HandleAtomicFault(ctx, inst, code.getCurr(), vaddr);
     code.lock();
     code.cmpxchg(mem, SizedReg(tmp, log2));
     code.jnz(loop);
@@ -692,6 +738,7 @@ void A64EmitX64::EmitAtomicCAS(A64EmitContext& ctx, IR::Inst* inst, size_t log2)
     const Xbyak::Reg64 desired = ctx.reg_alloc.UseGpr(args[3]);
     const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseScratchGpr(args[1]);
     StripTag(code, vaddr);
+    HandleAtomicFault(ctx, inst, code.getCurr(), vaddr);
     code.lock();
     code.cmpxchg(SizedPtr(code, log2, FastmemBase(conf, vaddr)), SizedReg(desired, log2));
     Extend(code, rax, rax, log2, false);
@@ -746,6 +793,7 @@ void A64EmitX64::EmitA64AtomicCAS128(A64EmitContext& ctx, IR::Inst* inst) {
         code.punpckhqdq(result, result);
         code.movq(rcx, result);
     }
+    HandleAtomicFault(ctx, inst, code.getCurr(), vaddr);
     code.lock();
     code.cmpxchg16b(ptr[FastmemBase(conf, vaddr)]);
     code.movq(result, rax);

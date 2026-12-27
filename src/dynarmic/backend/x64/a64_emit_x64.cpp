@@ -791,6 +791,7 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
     index_fb(0, read_fallbacks);
     index_fb(1, write_fallbacks);
     index_fb(2, exclusive_write_fallbacks);
+    index_fb(3, atomic_fallbacks);
     std::vector<FastmemPersist> fm_entries;
     fm_entries.reserve(fastmem_patch_info.size());
     const auto save_fm = [&](u64 fault_rip, const FastmemPatchInfo& info) {
@@ -1448,7 +1449,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
         mix(prelude_size);
         mix(cache_lo);
         mix(cache_hi);
-        for (const auto* m : {&read_fallbacks, &write_fallbacks, &exclusive_write_fallbacks}) {
+        for (const auto* m : {&read_fallbacks, &write_fallbacks, &exclusive_write_fallbacks, &atomic_fallbacks}) {
             u64 x = 0;
             for (const auto& [k, fn] : *m) {
                 x += reinterpret_cast<u64>(fn) * 0x9E3779B97F4A7C15ull;
@@ -1634,6 +1635,9 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
         } else if (fm.kind == 2) {
             const auto it = exclusive_write_fallbacks.find(key);
             if (it != exclusive_write_fallbacks.end()) fn = it->second;
+        } else if (fm.kind == 3) {
+            const auto it = atomic_fallbacks.find(key);
+            if (it != atomic_fallbacks.end()) fn = it->second;
         }
         if (!fn) {
             continue;
