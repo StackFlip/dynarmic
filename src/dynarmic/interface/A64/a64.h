@@ -69,10 +69,25 @@ public:
     /// x86Sim: the host CPU features emitted code may use (Backend::X64::HostFeature bits). Code saved under one
     /// set is not safe to load under another: a persistent cache's key holds them.
     static std::uint64_t HostFeatures();
+    /// How a loaded cache uses the relocated and linked copy of its code that lies next to it in files.
+    enum class SharedImage {
+        None,       ///< Do not use or write files: this process gets a private copy.
+        Automatic,  ///< Map the files. A process without address randomization writes them if they are missing.
+        Publish,    ///< Map the files, and write them if they are missing.
+        Published,  ///< Only map the files, and load nothing if they are missing or belong to another address layout.
+    };
     /// Load a previously saved cache. Returns blocks restored, or 0 on mismatch/failure.
     static std::size_t LoadPersistentCache(SharedCode& shared, const std::string& path,
                                            const std::uint8_t cache_uuid[16], std::uint64_t build_id,
-                                           std::uint64_t cache_lo, std::uint64_t cache_hi, bool shared_image = false);
+                                           std::uint64_t cache_lo, std::uint64_t cache_hi,
+                                           SharedImage shared_image = SharedImage::None);
+    /// Frees the disk space of the parts of a saved cache that loading it as SharedImage::Published does not read.
+    /// It can then no longer be loaded in another way. Does nothing if the file system cannot do this.
+    static void DiscardPublishedCode(const std::string& path);
+    /// Jit::InvalidateCacheRange without a Jit.
+    static void InvalidateSharedCacheRange(SharedCode& shared, std::uint64_t start_address, std::size_t length);
+    /// Calls observer(arg, pc, descriptor) for each block translated from now on, with the shared lock held.
+    static void SetTranslationObserver(SharedCode& shared, void (*observer)(void* arg, std::uint64_t pc, std::uint64_t descriptor), void* arg);
     /// x86Sim: place the next code cache at this address if free (shared AOT image: same layout in every process).
     static void SetCodeCacheAddress(std::uint64_t address);
     /// x86Sim: the next code cache also reserves an overflow region of up to `bytes` ending at `end`, where new code

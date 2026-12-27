@@ -134,6 +134,8 @@ struct Jit::SharedCode final {
     u64 invalidate_gen = 0;
     // x86Sim: tiered translation (UserConfig::interpret_threshold): the stub GetBlock hands out for a cold block
     std::atomic<CodePtr> interp_stub{nullptr};
+    void (*translation_observer)(void* arg, u64 pc, u64 descriptor) = nullptr;  // under mutex()
+    void* translation_observer_arg = nullptr;
 };
 
 std::string Jit::BlockCountHistogram() {
@@ -223,13 +225,35 @@ std::uint64_t Jit::HostFeatures() {
 
 std::size_t Jit::LoadPersistentCache(SharedCode& shared, const std::string& path,
                                      const std::uint8_t cache_uuid[16], std::uint64_t build_id,
-                                     std::uint64_t cache_lo, std::uint64_t cache_hi, bool shared_image) {
+                                     std::uint64_t cache_lo, std::uint64_t cache_hi, SharedImage shared_image) {
     std::unique_lock lock{shared.mutex()};
     const size_t n = shared.emitter.LoadPersistentCache(path, cache_uuid, build_id, cache_lo, cache_hi, shared_image);
     if (n) {
         shared.stats.blocks += n;
     }
     return n;
+}
+
+void Jit::DiscardPublishedCode(const std::string& path) {
+    A64EmitX64::DiscardPublishedCode(path);
+}
+
+void Jit::SetTranslationObserver(SharedCode& shared, void (*observer)(void*, std::uint64_t, std::uint64_t), void* arg) {
+    std::unique_lock lock{shared.mutex()};
+    shared.translation_observer = observer;
+    shared.translation_observer_arg = arg;
+}
+
+void Jit::InvalidateSharedCacheRange(SharedCode& shared, std::uint64_t start_address, std::size_t length) {
+    const auto range = boost::icl::discrete_interval<u64>::closed(start_address, start_address + length - 1);
+    std::unique_lock lock{shared.mutex()};
+    // x86sim: bump the generation (every thread drops its whole RSB on its next return) only when a block was
+    // actually unlinked. JavaScriptCore calls sys_icache_invalidate for every code write and patch (thousands
+    // per page load), mostly on freshly written code that was never translated: no RSB entry can point there.
+    // Bumped after the unlink, still under the lock, so a thread seeing the new gen also sees the unlinked blocks.
+    if (shared.emitter.InvalidateCacheRanges(boost::icl::interval_set<u64>{range})) {
+        ++shared.invalidate_gen;
+    }
 }
 
 struct Jit::Impl final {
@@ -371,19 +395,12 @@ public:
     }
 
     void InvalidateCacheRange(u64 start_address, size_t length) {
-        const auto end_address = static_cast<u64>(start_address + length - 1);
-        const auto range = boost::icl::discrete_interval<u64>::closed(start_address, end_address);
         if (conf.shared_translations) {
-            std::unique_lock lock{shared->mutex()};
-            // x86sim: bump the generation (every thread drops its whole RSB on its next return) only when a block was
-            // actually unlinked. JavaScriptCore calls sys_icache_invalidate for every code write and patch (thousands
-            // per page load), mostly on freshly written code that was never translated: no RSB entry can point there.
-            // Bumped after the unlink, still under the lock, so a thread seeing the new gen also sees the unlinked blocks.
-            if (emitter.InvalidateCacheRanges(boost::icl::interval_set<u64>{range})) {
-                ++shared->invalidate_gen;
-            }
+            InvalidateSharedCacheRange(*shared, start_address, length);
             return;
         }
+        const auto end_address = static_cast<u64>(start_address + length - 1);
+        const auto range = boost::icl::discrete_interval<u64>::closed(start_address, end_address);
         std::unique_lock lock{invalidation_mutex};
         invalid_cache_ranges.add(range);
         HaltExecution(HaltReason::CacheInvalidation);
@@ -878,6 +895,9 @@ private:
             const CodePtr entrypoint = emitter.Emit(ir_block).entrypoint;
             timespec t1;
             clock_gettime(CLOCK_MONOTONIC, &t1);
+            if (shared->translation_observer) {
+                shared->translation_observer(shared->translation_observer_arg, A64::LocationDescriptor{current_location}.PC(), current_location.Value());
+            }
             shared->stats.blocks++;
             shared->stats.guest_instructions += guest_instructions;
             shared->stats.code_bytes += block_of_code.getCurr<const u8*>() - start_code;

@@ -80,7 +80,8 @@ public:
     /// shared_image: map the code from a relocated, linked copy of the file (`<path>.<layout hash>.map`, written by the
     /// first process with this layout when ASLR is off) so processes share its pages (Stage 4 step 2).
     size_t LoadPersistentCache(const std::string& path, const u8 cache_uuid[16], u64 build_id,
-                               u64 cache_lo, u64 cache_hi, bool shared_image = false);
+                               u64 cache_lo, u64 cache_hi, A64::Jit::SharedImage shared_image);
+    static void DiscardPublishedCode(const std::string& path);
     std::vector<u64> DynamicDescriptors(u64 lo, u64 hi);  // Speed 31 (Jit::GetDynamicDescriptors)
     // x86Sim: fastmem faults taken, blocks retranslated with the address check (X86SIM_A64_PROFILE)
     u64 FastmemFaults() const { return fastmem_faults; }
@@ -290,7 +291,13 @@ public:
     u64* shared_invalidate_gen = nullptr;  // SharedCode::invalidate_gen (bumped when a block is retranslated checked)
 protected:
     std::vector<FastmemTable::StaticEntry> static_fm_own;  // static fastmem sites when the index file is not mapped
-    void PublishStaticIndex(const std::string& idx_path, std::vector<FastmemTable::StaticEntry> fm, std::vector<u64> cbs, bool complete);
+    // A site of a very long block: its recovery code is more than 64 KB away, too far for FastmemTable::StaticEntry.
+    struct FarFastmemSite {
+        u64 off;  // from GetCodeBegin()
+        u64 delta;
+        u64 callback;
+    };
+    void PublishStaticIndex(const std::string& idx_path, std::vector<FastmemTable::StaticEntry> fm, std::vector<u64> cbs, const std::vector<FarFastmemSite>& far_sites, bool may_write);
     bool MapStaticIndex(const std::string& idx_path, u8* begin);
     tsl::robin_map<u64, DoNotFastmemMarker> fastmem_recompile_markers;
     std::set<DoNotFastmemMarker> do_not_fastmem;

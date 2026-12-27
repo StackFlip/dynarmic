@@ -604,9 +604,10 @@ namespace {
 // A64JC04: reloc table + fastmem sites with callback rebound by fallback key (not absolute prelude addr).
 // A64JC05: also persist the x86 constant pool (RIP targets from movi/FP immediates).
 // A64JC06: block link sites (target, site offset, kind) so loaded blocks are linked, not dispatched (Speed 5).
-constexpr char kPersistMagic[8] = {'A', '6', '4', 'J', 'C', '0', '6', '\0'};
+// A64JC07: a hash of the contents, which names the files of the shared image (a copied cache keeps them).
+constexpr char kPersistMagic[8] = {'A', '6', '4', 'J', 'C', '0', '7', '\0'};
 // x86Sim Speed 18: one chunk (library / executable) of a chunked AOT image, see SaveChunk / AssembleChunks.
-constexpr char kChunkMagic[8] = {'A', '6', '4', 'C', 'K', '0', '1', '\0'};
+constexpr char kChunkMagic[8] = {'A', '6', '4', 'C', 'K', '0', '2', '\0'};
 constexpr u64 kWholeSlab = ~0ull;
 
 struct PersistHeader {
@@ -621,7 +622,22 @@ struct PersistHeader {
     u64 old_bases[static_cast<size_t>(A64EmitX64::RelocKind::Count)];
     u64 const_pool_used;  // bytes of ConstantPool to restore after the code slab
     u64 n_links;          // LinkPersist records after the fastmem records
+    u64 content;          // hash of the code and the constant pool
 };
+
+u64 HashWords(u64 h, const std::vector<u8>& bytes) {
+    size_t i = 0;
+    for (; i + 8 <= bytes.size(); i += 8) {
+        u64 w;
+        std::memcpy(&w, bytes.data() + i, 8);
+        h = (h ^ w) * 0x100000001b3ull;
+        h ^= h >> 29;
+    }
+    for (; i < bytes.size(); i++) {
+        h = (h ^ bytes[i]) * 0x100000001b3ull;
+    }
+    return h;
+}
 
 struct LinkPersist {
     u64 target;  // LocationDescriptor of the linked-to block
@@ -918,6 +934,7 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
     // movi-derived stores (e.g. dyld hash-table mask=1) write 0 → classic warm MAPERR.
     hdr.const_pool_used = pool.size();
     lock.unlock();
+    hdr.content = HashWords(HashWords(0xcbf29ce484222325ull, slab), pool);
 
     FILE* f = std::fopen(path.c_str(), "wb");
     if (!f) {
@@ -993,7 +1010,7 @@ std::vector<u64> A64EmitX64::ReadPersistentDescriptors(const std::string& path, 
     const bool ok = std::fread(&hdr, sizeof hdr, 1, f) == 1;
     const bool v5 = ok && std::memcmp(hdr.magic, "A64JC05", 8) == 0;
     if (v5) {
-        std::fseek(f, static_cast<long>(sizeof hdr - sizeof hdr.n_links), SEEK_SET);
+        std::fseek(f, static_cast<long>(offsetof(PersistHeader, n_links)), SEEK_SET);
     }
     if (ok && (v5 || std::memcmp(hdr.magic, kPersistMagic, 8) == 0) &&
         (build_id == 0 || hdr.build_id == build_id) && std::memcmp(hdr.uuid, cache_uuid, 16) == 0) {
@@ -1083,6 +1100,18 @@ std::vector<u8> A64EmitX64::ReadPersistentPool(const std::string& path) {
     return out;
 }
 
+void A64EmitX64::DiscardPublishedCode(const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "r+b");
+    if (!f) {
+        return;
+    }
+    FileView v;
+    if (ReadView(f, v)) {
+        (void)fallocate(fileno(f), FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, v.data_off, v.PoolOff() - v.data_off);
+    }
+    std::fclose(f);
+}
+
 namespace {
 // x86Sim Speed 9: the prelude (dispatcher, terminal handlers, ~7,700 fastmem fallback thunks: ~3.8 MB, ~1.8 MB of it
 // written) is byte-identical in every process with the same layout, yet each kept a private copy (~46 MB over one sim's
@@ -1090,7 +1119,7 @@ namespace {
 // the file MAP_PRIVATE over their identical copy (a page written later becomes private again). Layout differences (the
 // FastDispatch mask of apps vs daemons, a table that missed its fixed address) just give another file or no sharing.
 // X86SIM_A64_PRELUDE_SHARE=0 turns it off.
-void SharePrelude(const std::string& aot_path, u64 lo, u64 hi) {
+void SharePrelude(const std::string& aot_path, u64 lo, u64 hi, bool may_write) {
     if (hi <= lo || (std::getenv("X86SIM_A64_PRELUDE_SHARE") && std::atoi(std::getenv("X86SIM_A64_PRELUDE_SHARE")) == 0)) {
         return;
     }
@@ -1106,6 +1135,9 @@ void SharePrelude(const std::string& aot_path, u64 lo, u64 hi) {
     std::snprintf(hex, sizeof hex, ".prelude.%016llx", static_cast<unsigned long long>(h));
     const std::string file = aot_path + hex;
     int fd = open(file.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0 && !may_write) {
+        return;
+    }
     if (fd < 0) {
         const std::string tmp = file + ".tmp." + std::to_string(getpid());
         const int w = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
@@ -1333,7 +1365,11 @@ void* MapImageRange(const std::string& map_path, int mfd, u64 lo, u64 hi, off_t 
 }  // namespace
 
 size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_uuid[16], u64 build_id,
-                                       u64 cache_lo, u64 cache_hi, bool shared_image) {
+                                       u64 cache_lo, u64 cache_hi, A64::Jit::SharedImage shared_image) {
+    using SharedImage = A64::Jit::SharedImage;
+    // With address randomization every process has its own layout, unless the caller knows better (Publish).
+    const bool may_write = shared_image == SharedImage::Publish ||
+                           (shared_image == SharedImage::Automatic && (personality(0xffffffff) & ADDR_NO_RANDOMIZE));
     int lock_fd = -1;
     SCOPE_EXIT {
         if (lock_fd >= 0) {
@@ -1430,18 +1466,15 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
     const u64 end_ceil = (end_u64 + page - 1) & ~(page - 1);
     std::string map_path;
     bool mapped = false;
-    if (shared_image && !std::getenv("X86SIM_A64_JITCACHE_NOLINK") && !std::getenv("X86SIM_A64_JITCACHE_SKIP_RANGE")) {
+    if (shared_image != SharedImage::None && !std::getenv("X86SIM_A64_JITCACHE_NOLINK") && !std::getenv("X86SIM_A64_JITCACHE_SKIP_RANGE")) {
         u64 h = 0xcbf29ce484222325ull;
         const auto mix = [&h](u64 v) {
             for (int i = 0; i < 8; i++) {
                 h = (h ^ ((v >> (8 * i)) & 0xff)) * 0x100000001b3ull;
             }
         };
-        struct stat st {};
-        if (fstat(fileno(f), &st) == 0) {
-            mix(static_cast<u64>(st.st_size));
-            mix(static_cast<u64>(st.st_mtim.tv_sec) * 1000000000ull + static_cast<u64>(st.st_mtim.tv_nsec));
-            mix(static_cast<u64>(st.st_ino));
+        for (u64 v : {hdr.content, hdr.build_id, hdr.code_size, hdr.n_blocks, hdr.n_relocs, hdr.n_fastmem, hdr.const_pool_used, hdr.n_links}) {
+            mix(v);
         }
         for (u64 b : new_bases) {
             mix(b);
@@ -1461,7 +1494,9 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
         map_path = path + hex;
         // Speed 7: one process at a time builds and publishes the .map/.idx; the others wait here and map them
         // (with every daemon on the image, ~25 processes start together and each built a private copy).
-        lock_fd = open((map_path + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (shared_image != SharedImage::Published) {
+            lock_fd = open((map_path + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        }
         if (lock_fd >= 0) {
             flock(lock_fd, LOCK_EX);
         }
@@ -1482,7 +1517,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
     }
     // Speed 7: static image metadata (see EmitX64::StaticImage); X86SIM_A64_AOT_LAZY=0 registers every block as before.
     const bool lazy = !map_path.empty() && !(std::getenv("X86SIM_A64_AOT_LAZY") && std::atoi(std::getenv("X86SIM_A64_AOT_LAZY")) == 0);
-    // Speed 10: a published .map + complete .idx for this layout is all a process needs (sorted blocks, links and
+    // Speed 10: a published .map + .idx for this layout is all a process needs (sorted blocks, links and
     // fastmem sites; the layout hash in the name pins the fallbacks the index refers to). Every process on the image
     // used to parse ~1.2M entries, sort them and compare the result with the .idx (~300 ms each, 25+ per boot).
     // Training (AOT_BUILD / AOT_AUTOSAVE=1) keeps the full parse: a later save needs the reloc table.
@@ -1509,7 +1544,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
                 std::fclose(f);
                 patch_information.clear();
                 ClearFastDispatchTable();
-                SharePrelude(path, reinterpret_cast<u64>(code.getCode()), floor_u);
+                SharePrelude(path, reinterpret_cast<u64>(code.getCode()), floor_u, may_write);
                 return static_image.n_blocks;
             }
             static_image.Reset();
@@ -1517,6 +1552,10 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
             fastmem_patch_info.clear();
         }
         std::fseek(f, data_off, SEEK_SET);
+    }
+    if (shared_image == SharedImage::Published) {
+        std::fclose(f);
+        return 0;
     }
 
     // one fread per section (it was three per block entry: ~4M calls per process)
@@ -1616,7 +1655,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
     fastmem_patch_info.clear();
     size_t fm_bound = 0;
     size_t fm_call_patched = 0;
-    size_t fm_outside = 0;  // sites not in the static table (the .idx alone is then incomplete)
+    std::vector<FarFastmemSite> far_sites;  // sites that do not fit in the static table's entries
     for (const auto& fm : fm_entries) {
         if (fm.fault_off < 0 || static_cast<u64>(fm.fault_off) >= hdr.code_size) {
             continue;
@@ -1651,7 +1690,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
             static_fm.push_back({static_cast<u32>(fm.fault_off), static_cast<u16>(delta), static_cast<u16>(ci)});
         } else {
             fastmem_patch_info.emplace(fault, FastmemPatchInfo{resume, reinterpret_cast<u64>(fn)});
-            fm_outside++;
+            far_sites.push_back({static_cast<u64>(fm.fault_off), delta, reinterpret_cast<u64>(fn)});
         }
         fm_bound++;
         // Abort stub shape: call wrapped_fn; <resume>. Patch E8 rel32 immediately before resume.
@@ -1797,9 +1836,8 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
         std::fprintf(stderr, "a64jitcache: %zu link sites, %zu target blocks linked, %s, fm calls patched %zu\n", links.size(),
                      linked, mapped ? "mapped" : "copied", fm_call_patched);
     }
-    // First process with this layout: write the relocated, linked code for the next ones (ASLR off only; with ASLR
-    // every process has its own layout), then map it over our private copy so this process shares it too.
-    if (!mapped && !map_path.empty() && (personality(0xffffffff) & ADDR_NO_RANDOMIZE) && end_u64 > floor_u) {
+    // First process with this layout: write the relocated, linked code for the next ones, then map it over our private copy so this process shares it too.
+    if (!mapped && !map_path.empty() && may_write && end_u64 > floor_u) {
         const std::string tmp = map_path + ".tmp." + std::to_string(getpid());
         const int wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (wfd >= 0) {
@@ -1862,27 +1900,27 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
         }
     }
     if (lazy) {
-        PublishStaticIndex(map_path + ".idx", std::move(static_fm), std::move(static_cbs), fm_outside == 0);
+        PublishStaticIndex(map_path + ".idx", std::move(static_fm), std::move(static_cbs), far_sites, may_write);
     }
     ClearFastDispatchTable();
     if (!map_path.empty()) {
-        SharePrelude(path, reinterpret_cast<u64>(code.getCode()), floor_u);
+        SharePrelude(path, reinterpret_cast<u64>(code.getCode()), floor_u, may_write);
     }
     return loaded;
 }
 
 namespace {
-constexpr char kIndexMagic[8] = {'A', '6', '4', 'I', 'D', 'X', '0', '2'};
+constexpr char kIndexMagic[8] = {'A', '6', '4', 'I', 'D', 'X', '0', '3'};
 struct IndexHeader {
     char magic[8];
     u64 n_blocks, n_links, n_fm, n_cbs;
-    u64 complete;  // Speed 10: every fastmem site is in the static table (MapStaticIndex may skip the image parse)
+    u64 n_far;  // FarFastmemSite records after the static table: with them the index holds every fastmem site
 };
 }  // namespace
 
 // Speed 7: the first process with a layout writes the static arrays to <map>.idx (published with link(), like the
 // .map); every process maps the file shared and drops its private arrays when the contents match.
-void A64EmitX64::PublishStaticIndex(const std::string& idx_path, std::vector<FastmemTable::StaticEntry> fm, std::vector<u64> cbs, bool complete) {
+void A64EmitX64::PublishStaticIndex(const std::string& idx_path, std::vector<FastmemTable::StaticEntry> fm, std::vector<u64> cbs, const std::vector<FarFastmemSite>& far_sites, bool may_write) {
     static_image.dead.assign((static_image.n_blocks + 63) / 64, 0);
     static_image.live.assign((static_image.n_blocks + 63) / 64, 0);
     static_image.active = true;
@@ -1893,17 +1931,19 @@ void A64EmitX64::PublishStaticIndex(const std::string& idx_path, std::vector<Fas
     h.n_links = static_image.n_links;
     h.n_fm = fm.size();
     h.n_cbs = cbs.size();
-    h.complete = complete;
+    h.n_far = far_sites.size();
     const size_t o_cbs = sizeof h, o_blocks = o_cbs + cbs.size() * 8, o_links = o_blocks + h.n_blocks * sizeof(StaticImage::Block),
-                 o_fm = o_links + h.n_links * sizeof(StaticImage::Link), len = o_fm + fm.size() * sizeof(FastmemTable::StaticEntry);
+                 o_fm = o_links + h.n_links * sizeof(StaticImage::Link), o_far = o_fm + fm.size() * sizeof(FastmemTable::StaticEntry),
+                 len = o_far + far_sites.size() * sizeof(FarFastmemSite);
     const auto same = [&](const u8* m) {
         return std::memcmp(m, &h, sizeof h) == 0 && std::memcmp(m + o_cbs, cbs.data(), cbs.size() * 8) == 0 &&
                std::memcmp(m + o_blocks, static_image.blocks, h.n_blocks * sizeof(StaticImage::Block)) == 0 &&
                std::memcmp(m + o_links, static_image.links, h.n_links * sizeof(StaticImage::Link)) == 0 &&
-               std::memcmp(m + o_fm, fm.data(), fm.size() * sizeof(FastmemTable::StaticEntry)) == 0;
+               std::memcmp(m + o_fm, fm.data(), fm.size() * sizeof(FastmemTable::StaticEntry)) == 0 &&
+               std::memcmp(m + o_far, far_sites.data(), far_sites.size() * sizeof(FarFastmemSite)) == 0;
     };
     int fd = open(idx_path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0 && (personality(0xffffffff) & ADDR_NO_RANDOMIZE)) {
+    if (fd < 0 && may_write) {
         const std::string tmp = idx_path + ".tmp." + std::to_string(getpid());
         if (FILE* w = std::fopen(tmp.c_str(), "wb")) {
             bool ok = std::fwrite(&h, sizeof h, 1, w) == 1;
@@ -1911,6 +1951,7 @@ void A64EmitX64::PublishStaticIndex(const std::string& idx_path, std::vector<Fas
             ok = ok && std::fwrite(static_image.blocks, sizeof(StaticImage::Block), h.n_blocks, w) == h.n_blocks;
             ok = ok && std::fwrite(static_image.links, sizeof(StaticImage::Link), h.n_links, w) == h.n_links;
             ok = ok && std::fwrite(fm.data(), sizeof(FastmemTable::StaticEntry), fm.size(), w) == fm.size();
+            ok = ok && std::fwrite(far_sites.data(), sizeof(FarFastmemSite), far_sites.size(), w) == far_sites.size();
             ok = std::fclose(w) == 0 && ok;
             if (ok) {
                 (void)link(tmp.c_str(), idx_path.c_str());
@@ -1966,7 +2007,7 @@ void A64EmitX64::PublishStaticIndex(const std::string& idx_path, std::vector<Fas
     malloc_trim(0);
 }
 
-// Speed 10: adopt a published, complete .idx without the image parse (see LoadPersistentCache). The file was written
+// Speed 10: adopt a published .idx without the image parse (see LoadPersistentCache). The file was written
 // by a process with this layout (the name's hash), so its callbacks and offsets hold here.
 bool A64EmitX64::MapStaticIndex(const std::string& idx_path, u8* begin) {
     const int fd = open(idx_path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -1976,9 +2017,10 @@ bool A64EmitX64::MapStaticIndex(const std::string& idx_path, u8* begin) {
     struct stat st {};
     IndexHeader h{};
     bool ok = fstat(fd, &st) == 0 && pread(fd, &h, sizeof h, 0) == static_cast<ssize_t>(sizeof h) &&
-              std::memcmp(h.magic, kIndexMagic, 8) == 0 && h.complete == 1;
+              std::memcmp(h.magic, kIndexMagic, 8) == 0;
     const size_t o_cbs = sizeof h, o_blocks = o_cbs + h.n_cbs * 8, o_links = o_blocks + h.n_blocks * sizeof(StaticImage::Block),
-                 o_fm = o_links + h.n_links * sizeof(StaticImage::Link), len = o_fm + h.n_fm * sizeof(FastmemTable::StaticEntry);
+                 o_fm = o_links + h.n_links * sizeof(StaticImage::Link), o_far = o_fm + h.n_fm * sizeof(FastmemTable::StaticEntry),
+                 len = o_far + h.n_far * sizeof(FarFastmemSite);
     ok = ok && static_cast<size_t>(st.st_size) == len;
     void* m = ok ? mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
     close(fd);
@@ -2002,6 +2044,12 @@ bool A64EmitX64::MapStaticIndex(const std::string& idx_path, u8* begin) {
     std::vector<u64> cbs(h.n_cbs);
     std::memcpy(cbs.data(), mb + o_cbs, h.n_cbs * 8);
     fastmem_patch_info.SetStatic(reinterpret_cast<u64>(begin), reinterpret_cast<const FastmemTable::StaticEntry*>(mb + o_fm), h.n_fm, std::move(cbs));
+    for (u64 i = 0; i < h.n_far; i++) {
+        FarFastmemSite site;
+        std::memcpy(&site, mb + o_far + i * sizeof site, sizeof site);
+        const u64 fault = reinterpret_cast<u64>(begin) + site.off;
+        fastmem_patch_info.emplace(fault, FastmemPatchInfo{fault + site.delta, site.callback});
+    }
     return true;
 }
 
