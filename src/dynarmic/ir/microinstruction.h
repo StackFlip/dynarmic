@@ -150,6 +150,12 @@ private:
     void Use(const Value& value);
     void UndoUse(const Value& value);
 
+public:
+    /// Where the backend's register allocator last found this value. The allocator checks it before use.
+    static constexpr std::uint8_t no_location = 0xFF;
+    mutable std::uint8_t last_location = no_location;
+
+private:
     Opcode op;
     unsigned use_count = 0;
     unsigned name = 0;

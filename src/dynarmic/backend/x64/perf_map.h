@@ -20,6 +20,9 @@ void PerfMapRegister(T start, const void* end, std::string_view friendly_name) {
     detail::PerfMapRegister(mcl::bit_cast<const void*>(start), end, friendly_name);
 }
 
+/// Whether PerfMapRegister records anything: only when PERF_BUILDID_DIR is set.
+bool PerfMapEnabled();
+
 void PerfMapClear();
 
 }  // namespace Dynarmic::Backend::X64

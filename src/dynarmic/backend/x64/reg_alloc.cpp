@@ -508,7 +508,7 @@ void RegAlloc::ReleaseStackSpace(size_t stack_space) {
     code.add(code.rsp, static_cast<u32>(stack_space));
 }
 
-static_assert(NonSpillHostLocCount + SpillCount <= 128, "RegAlloc::scope_dirty holds 128 locations");
+static_assert(NonSpillHostLocCount + SpillCount <= 128, "RegAlloc::scope_dirty and IR::Inst::last_location hold 128 locations");
 
 void RegAlloc::EndOfAllocScope() {
     for (size_t w = 0; w < scope_dirty.size(); w++) {
@@ -530,28 +530,36 @@ void RegAlloc::EmitVerboseDebuggingOutput() {
 }
 
 HostLoc RegAlloc::SelectARegister(const std::vector<HostLoc>& desired_locations) const {
-    std::vector<HostLoc> candidates = desired_locations;
-
-    // Find all locations that have not been allocated..
-    const auto allocated_locs = std::partition(candidates.begin(), candidates.end(), [this](auto loc) {
-        return !this->LocInfo(loc).IsLocked();
-    });
-    candidates.erase(allocated_locs, candidates.end());
-    ASSERT_MSG(!candidates.empty(), "All candidate registers have already been allocated");
-
-    // Selects the best location out of the available locations.
     // TODO: Actually do LRU or something. Currently we just try to pick something without a value if possible.
-
-    std::partition(candidates.begin(), candidates.end(), [this](auto loc) {
-        return this->LocInfo(loc).IsEmpty();
-    });
-
-    return candidates.front();
+    std::optional<HostLoc> occupied;
+    for (const HostLoc loc : desired_locations) {
+        const HostLocInfo& info = LocInfo(loc);
+        if (info.IsLocked()) {
+            continue;
+        }
+        if (info.IsEmpty()) {
+            return loc;
+        }
+        if (!occupied) {
+            occupied = loc;
+        }
+    }
+    ASSERT_MSG(occupied, "All candidate registers have already been allocated");
+    return *occupied;
 }
 
 std::optional<HostLoc> RegAlloc::ValueLocation(const IR::Inst* value) const {
+    // A value has one location at a time. Looking through all of them was a fifth of the time to translate.
+    const size_t last = value->last_location;
+    if (last == IR::Inst::no_location) {
+        return std::nullopt;  // never defined
+    }
+    if (hostloc_info[last].ContainsValue(value)) {
+        return static_cast<HostLoc>(last);
+    }
     for (size_t i = 0; i < hostloc_info.size(); i++) {
         if (hostloc_info[i].ContainsValue(value)) {
+            value->last_location = static_cast<u8>(i);
             return static_cast<HostLoc>(i);
         }
     }
@@ -562,6 +570,7 @@ std::optional<HostLoc> RegAlloc::ValueLocation(const IR::Inst* value) const {
 void RegAlloc::DefineValueImpl(IR::Inst* def_inst, HostLoc host_loc) {
     ASSERT_MSG(!ValueLocation(def_inst), "def_inst has already been defined");
     LocInfo(host_loc).AddValue(def_inst);
+    def_inst->last_location = static_cast<u8>(host_loc);
 }
 
 void RegAlloc::DefineValueImpl(IR::Inst* def_inst, const IR::Value& use_inst) {
