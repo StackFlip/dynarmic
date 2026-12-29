@@ -354,8 +354,10 @@ ExceptionHandler::~ExceptionHandler() = default;
 
 #if defined(MCL_ARCHITECTURE_X86_64)
 void ExceptionHandler::Register(X64::BlockOfCode& code) {
-    const u64 code_begin = mcl::bit_cast<u64>(code.getCode());
-    const u64 code_end = code_begin + code.GetTotalCodeSize();
+    // Code of image regions, directly below the code cache, faults like the rest.
+    const u8* const image_area = code.ImageAreaBase();
+    const u64 code_begin = mcl::bit_cast<u64>(image_area ? image_area : code.getCode());
+    const u64 code_end = mcl::bit_cast<u64>(code.getCode()) + code.GetTotalCodeSize();
     const u64 extra_begin = mcl::bit_cast<u64>(code.OverflowBase());
     impl = std::make_unique<Impl>(code_begin, code_end, extra_begin, extra_begin ? extra_begin + code.OverflowSize() : 0);
 }
