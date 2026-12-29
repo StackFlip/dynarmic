@@ -176,6 +176,8 @@ struct Jit::SharedCode final {
     }
     // x86Sim: tiered translation (UserConfig::interpret_threshold): the stub GetBlock hands out for a cold block
     std::atomic<CodePtr> interp_stub{nullptr};
+    void (*translation_observer)(void* arg, u64 pc, u64 descriptor) = nullptr;  // under mutex()
+    void* translation_observer_arg = nullptr;
 };
 
 std::string Jit::BlockCountHistogram() {
@@ -337,6 +339,12 @@ void Jit::EndImageRegion(SharedCode& shared) {
 
 std::size_t Jit::LoadImageRegion(SharedCode& shared, int fd, std::uint64_t offset, const std::uint8_t key[16], std::uint64_t build_id) {
     return shared.emitter.LoadImageRegion(fd, offset, key, build_id);
+}
+
+void Jit::SetTranslationObserver(SharedCode& shared, void (*observer)(void*, std::uint64_t, std::uint64_t), void* arg) {
+    std::unique_lock lock{shared.mutex()};
+    shared.translation_observer = observer;
+    shared.translation_observer_arg = arg;
 }
 
 std::uint64_t Jit::ImageCacheGrowth(SharedCode& shared) {
@@ -1033,6 +1041,9 @@ private:
             const auto start_code = block_of_code.getCurr<const u8*>();
             // Emit may re-enter GetBlock via LookupBlock (block linking); recursive_mutex allows that.
             const CodePtr entrypoint = emitter.Emit(ir_block).entrypoint;
+            if (conf.shared_translations && shared->translation_observer) {
+                shared->translation_observer(shared->translation_observer_arg, A64::LocationDescriptor{current_location}.PC(), current_location.Value());
+            }
             timespec t1;
             clock_gettime(CLOCK_MONOTONIC, &t1);
             shared->stats.blocks++;

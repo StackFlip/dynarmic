@@ -63,6 +63,9 @@ public:
     /// shared cache, like InvalidateCacheRange on one of them. The blocks are unlinked at once; a Jit executing one
     /// finishes it.
     static void InvalidateCacheRange(SharedCode& shared, std::uint64_t start_address, std::size_t length);
+    /// Calls observer(arg, pc, descriptor) for each block translated from now on, with the translation lock held.
+    /// Blocks that come from an image cache or an image region are not translated.
+    static void SetTranslationObserver(SharedCode& shared, void (*observer)(void* arg, std::uint64_t pc, std::uint64_t descriptor), void* arg);
     /// Bytes of the shared code cache not yet used.
     static std::size_t SpaceRemaining(SharedCode& shared);
     /// Drops every translation of the shared cache and emits new code from the start of the cache again. Shared code
