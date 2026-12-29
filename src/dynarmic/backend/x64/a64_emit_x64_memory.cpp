@@ -383,11 +383,18 @@ void A64EmitX64::GenFastmemFallbacks() {
                     EmitFallbackPinnedStore();
                     callback.EmitCall(code);
                     EmitFallbackPinnedLoad();
+                    Xbyak::Label aborted;
+                    if (conf.check_halt_on_memory_access) {
+                        // The guest register for the result may live in value_idx. It keeps its value after a fault.
+                        code.test(dword[r15 + JSO(halt_reason)], static_cast<u32>(HaltReason::MemoryAbort));
+                        code.jnz(aborted);
+                    }
                     if (value_idx != code.ABI_RETURN.getIdx()) {
                         code.mov(Xbyak::Reg64{value_idx}, code.ABI_RETURN);
                     }
-                    restore_except(HostLocRegIdx(value_idx));
                     code.ZeroExtendFrom(bitsize, Xbyak::Reg64{value_idx});
+                    code.L(aborted);
+                    restore_except(HostLocRegIdx(value_idx));
                     code.ret();
                     if (PerfMapEnabled()) {
                         PerfMapRegister(read_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a64_read_fallback_{}", bitsize));
