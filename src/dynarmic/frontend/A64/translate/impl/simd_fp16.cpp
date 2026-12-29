@@ -299,32 +299,12 @@ IR::U128 ConvertFixedHalf(TranslatorVisitor& v, bool Q, const IR::U128& operand,
     return to_float ? FixedToHalf(v, Q, operand, fbits, sign) : HalfToFixed(v, operand, fbits, sign, FP::RoundingMode::TowardsZero);
 }
 
-bool TranslatorVisitor::FADD_1(bool Q, Vec Vm, Vec Vn, Vec Vd) {
-    return Arithmetic(*this, Q, Vm, Vn, Vd, Add);
-}
-
-bool TranslatorVisitor::FSUB_1(bool Q, Vec Vm, Vec Vn, Vec Vd) {
-    return Arithmetic(*this, Q, Vm, Vn, Vd, Sub);
-}
-
-bool TranslatorVisitor::FMUL_vec_1(bool Q, Vec Vm, Vec Vn, Vec Vd) {
-    return Arithmetic(*this, Q, Vm, Vn, Vd, Mul);
-}
-
 bool TranslatorVisitor::FMULX_vec_3(bool Q, Vec Vm, Vec Vn, Vec Vd) {
     return Arithmetic(*this, Q, Vm, Vn, Vd, MulX);
 }
 
 bool TranslatorVisitor::FDIV_1(bool Q, Vec Vm, Vec Vn, Vec Vd) {
     return Arithmetic(*this, Q, Vm, Vn, Vd, Div);
-}
-
-bool TranslatorVisitor::FMAX_1(bool Q, Vec Vm, Vec Vn, Vec Vd) {
-    return Arithmetic(*this, Q, Vm, Vn, Vd, Max);
-}
-
-bool TranslatorVisitor::FMIN_1(bool Q, Vec Vm, Vec Vn, Vec Vd) {
-    return Arithmetic(*this, Q, Vm, Vn, Vd, Min);
 }
 
 bool TranslatorVisitor::FMAXNM_1(bool Q, Vec Vm, Vec Vn, Vec Vd) {
@@ -519,40 +499,21 @@ bool TranslatorVisitor::FCVTPU_1(Vec Vn, Vec Vd) {
     return ScalarFloatToInteger(*this, Vn, Vd, Signedness::Unsigned, FP::RoundingMode::TowardsPlusInfinity);
 }
 
-bool TranslatorVisitor::FCVTZS_int_3(bool Q, Vec Vn, Vec Vd) {
-    return FloatToInteger(*this, Q, Vn, Vd, Signedness::Signed, FP::RoundingMode::TowardsZero);
-}
-
 bool TranslatorVisitor::FCVTZS_int_1(Vec Vn, Vec Vd) {
     return ScalarFloatToInteger(*this, Vn, Vd, Signedness::Signed, FP::RoundingMode::TowardsZero);
-}
-
-bool TranslatorVisitor::FCVTZU_int_3(bool Q, Vec Vn, Vec Vd) {
-    return FloatToInteger(*this, Q, Vn, Vd, Signedness::Unsigned, FP::RoundingMode::TowardsZero);
 }
 
 bool TranslatorVisitor::FCVTZU_int_1(Vec Vn, Vec Vd) {
     return ScalarFloatToInteger(*this, Vn, Vd, Signedness::Unsigned, FP::RoundingMode::TowardsZero);
 }
 
-bool TranslatorVisitor::SCVTF_int_3(bool Q, Vec Vn, Vec Vd) {
-    return IntegerToFloat(*this, Q, Vn, Vd, Signedness::Signed);
-}
-
 bool TranslatorVisitor::SCVTF_int_1(Vec Vn, Vec Vd) {
     return ScalarIntegerToFloat(*this, Vn, Vd, Signedness::Signed);
 }
 
-bool TranslatorVisitor::UCVTF_int_3(bool Q, Vec Vn, Vec Vd) {
-    return IntegerToFloat(*this, Q, Vn, Vd, Signedness::Unsigned);
-}
 
 bool TranslatorVisitor::UCVTF_int_1(Vec Vn, Vec Vd) {
     return ScalarIntegerToFloat(*this, Vn, Vd, Signedness::Unsigned);
-}
-
-bool TranslatorVisitor::FMUL_elt_3(bool Q, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
-    return MultiplyByElement(*this, Q, IndexedElement(*this, L, M, Vmlo, H), Vn, Vd, Mul);
 }
 
 bool TranslatorVisitor::FMUL_elt_1(Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {

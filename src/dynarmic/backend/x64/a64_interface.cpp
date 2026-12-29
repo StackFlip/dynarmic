@@ -78,6 +78,7 @@ static RunCodeCallbacks GenRunCodeCallbacks(A64::UserCallbacks* cb, CodePtr (*Lo
                 }
             }
         },
+        conf.shared_translations,
     };
 }
 
@@ -115,13 +116,38 @@ static Optimization::PolyfillOptions GenPolyfillOptions(const BlockOfCode& code)
 struct Jit::SharedCode final {
     explicit SharedCode(UserConfig conf_)
             : conf(conf_)
-            , block_of_code(GenRunCodeCallbacks(conf.callbacks, &LookupBlockThunk, nullptr, conf), JitStateInfo{A64JitState{}, static_cast<size_t>(A64JitState::kR15Bias)}, conf.code_cache_size, GenRCP(conf))
+            , block_of_code(GenRunCodeCallbacks(conf.callbacks, &LookupBlockThunk, nullptr, conf), JitStateInfo{A64JitState{}, static_cast<size_t>(A64JitState::kR15Bias)}, conf.code_cache_size, GenRCP(conf),
+                            conf.shared_translations ? std::min<size_t>(conf.image_area_size, size_t{1} << 30) : 0)
             , emitter(block_of_code, conf, nullptr)
             , polyfill_options(GenPolyfillOptions(block_of_code)) {
         emitter.shared_invalidate_gen = &invalidate_gen;
     }
 
     static CodePtr LookupBlockThunk(void*);
+
+    void InvalidateRange(u64 start_address, size_t length) {
+        const auto end_address = static_cast<u64>(start_address + length - 1);
+        const auto range = boost::icl::discrete_interval<u64>::closed(start_address, end_address);
+        std::unique_lock lock{mutex()};
+        // x86sim: bump the generation (every thread drops its whole RSB on its next return) only when a block was
+        // actually unlinked. JavaScriptCore calls sys_icache_invalidate for every code write and patch (thousands
+        // per page load), mostly on freshly written code that was never translated: no RSB entry can point there.
+        // Bumped after the unlink, still under the lock, so a thread seeing the new gen also sees the unlinked blocks.
+        invalidated[invalidations++ % invalidated.size()] = {start_address, end_address};
+        if (emitter.InvalidateCacheRanges(boost::icl::interval_set<u64>{range})) {
+            ++invalidate_gen;
+        }
+    }
+
+    // Every Jit on this cache is outside it (the caller's guarantee): no thread executes the code or returns into it.
+    void Reset() {
+        std::unique_lock lock{mutex()};
+        // Every Jit drops its RSB and its lookup cache on its next run, and FastDispatchProbe sees an empty table.
+        ++invalidate_gen;
+        emitter.ClearCache();
+        interp_stub.store(nullptr, std::memory_order_relaxed);
+        block_of_code.ClearCache();
+    }
 
     const UserConfig conf;
     BlockOfCode block_of_code;
@@ -132,10 +158,24 @@ struct Jit::SharedCode final {
     // Bumped under mutex() on every shared Invalidate/Clear so a thread that translated IR
     // without the lock can detect a concurrent invalidation and discard that IR.
     u64 invalidate_gen = 0;
+    // The last invalidated ranges (under the mutex): code translated while it was rewritten is not registered. invalidate_gen
+    // can't tell, it only counts invalidations that found a block.
+    u64 invalidations = 0;
+    std::array<std::pair<u64, u64>, 64> invalidated{};  // first and last byte
+    bool InvalidatedSince(u64 since, u64 first, u64 last) const {
+        if (invalidations - since > invalidated.size()) {
+            return true;
+        }
+        for (u64 i = since; i < invalidations; i++) {
+            const auto& [lo, hi] = invalidated[i % invalidated.size()];
+            if (lo <= last && first <= hi) {
+                return true;
+            }
+        }
+        return false;
+    }
     // x86Sim: tiered translation (UserConfig::interpret_threshold): the stub GetBlock hands out for a cold block
     std::atomic<CodePtr> interp_stub{nullptr};
-    void (*translation_observer)(void* arg, u64 pc, u64 descriptor) = nullptr;  // under mutex()
-    void* translation_observer_arg = nullptr;
 };
 
 std::string Jit::BlockCountHistogram() {
@@ -203,9 +243,37 @@ void Jit::UnlockShared(SharedCode& shared) {
     shared.mutex().unlock();
 }
 
+void Jit::InvalidateCacheRange(SharedCode& shared, std::uint64_t start_address, std::size_t length) {
+    shared.InvalidateRange(start_address, length);
+}
+
+std::size_t Jit::SpaceRemaining(SharedCode& shared) {
+    std::unique_lock lock{shared.mutex()};
+    return shared.block_of_code.SpaceRemaining();
+}
+
+void Jit::ResetCode(SharedCode& shared) {
+    shared.Reset();
+}
+
+void Jit::ResetSharedLockInChild(SharedCode& shared) {
+    new (&shared.mutex()) std::recursive_mutex();
+}
+
 std::string Jit::GetMemoryReport(SharedCode& shared) {
     std::unique_lock lock{shared.mutex()};
     return shared.emitter.MemoryReport();
+}
+
+std::size_t Jit::DropLiveTranslations(SharedCode& shared) {
+    std::unique_lock lock{shared.mutex()};
+    std::vector<CodePtr> pinned;
+    if (CodePtr s = shared.interp_stub.load(std::memory_order_acquire)) {
+        pinned.push_back(s);
+    }
+    const std::size_t bytes = shared.emitter.DropLiveTranslations(pinned);
+    ++shared.invalidate_gen;  // every thread's return predictions go (they may point into the dropped code)
+    return bytes;
 }
 
 std::shared_ptr<Jit::SharedCode> Jit::MakeSharedCode(UserConfig conf) {
@@ -219,41 +287,81 @@ std::size_t Jit::SavePersistentCache(SharedCode& shared, const std::string& path
     return shared.emitter.SavePersistentCache(path, cache_uuid, build_id, cache_lo, cache_hi);  // locks itself
 }
 
+std::size_t Jit::SaveImageCache(SharedCode& shared, std::FILE* f, const std::uint8_t key[16], std::uint64_t build_id,
+                                const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+    return shared.emitter.SaveImageCache(f, key, build_id, ranges);  // locks itself
+}
+
+std::size_t Jit::LoadImageCache(SharedCode& shared, const std::uint8_t* data, std::size_t size,
+                                const std::uint8_t key[16], std::uint64_t build_id) {
+    std::unique_lock lock{shared.mutex()};
+    return shared.emitter.LoadImageCache(data, size, key, build_id);
+}
+
+std::size_t Jit::ActivateCachedRange(SharedCode& shared, std::uint64_t lo, std::uint64_t hi) {
+    std::unique_lock lock{shared.mutex()};
+    return shared.emitter.ActivateCachedRange(lo, hi);
+}
+
+void Jit::DiscardCachedRange(SharedCode& shared, std::uint64_t lo, std::uint64_t hi) {
+    std::unique_lock lock{shared.mutex()};
+    shared.emitter.DiscardCachedRange(lo, hi);
+}
+
+void Jit::ImageAreaLayout(SharedCode& shared, std::uint64_t& area_size, std::uint64_t& pool_slice_begin, std::uint64_t& pool_end) {
+    auto& code = shared.block_of_code;
+    area_size = code.ImageAreaBase() ? code.ImageAreaSize() : 0;
+    pool_slice_begin = area_size ? code.GetConstantPool().SliceBase() : 0;
+    pool_end = area_size ? code.GetConstantPoolTotalBytes() : 0;
+}
+
+bool Jit::BeginImageRegion(SharedCode& shared, std::uint64_t region_off, std::uint64_t region_size, std::uint64_t pool_off, std::uint64_t pool_size) {
+    return shared.emitter.BeginImageRegion(region_off, region_size, pool_off, pool_size);
+}
+
+std::uint64_t Jit::ImageRegionUsed(SharedCode& shared, std::uint64_t* pool_used) {
+    std::unique_lock lock{shared.emitter.shared_mutex};
+    if (pool_used) {
+        *pool_used = shared.block_of_code.GetConstantPool().InSlice() ? shared.block_of_code.GetConstantPool().SliceUsed() : 0;
+    }
+    return shared.emitter.ImageRegionUsed();
+}
+
+std::size_t Jit::SaveImageRegion(SharedCode& shared, std::FILE* f, const std::uint8_t key[16], std::uint64_t build_id) {
+    return shared.emitter.SaveImageRegion(f, key, build_id);
+}
+
+void Jit::EndImageRegion(SharedCode& shared) {
+    shared.emitter.EndImageRegion();
+}
+
+std::size_t Jit::LoadImageRegion(SharedCode& shared, int fd, std::uint64_t offset, const std::uint8_t key[16], std::uint64_t build_id) {
+    return shared.emitter.LoadImageRegion(fd, offset, key, build_id);
+}
+
+std::uint64_t Jit::ImageCacheGrowth(SharedCode& shared) {
+    std::unique_lock lock{shared.mutex()};
+    return shared.emitter.ImageCacheGrowth();
+}
+
+std::uint64_t Jit::ImageCacheGrowth(SharedCode& shared, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+    std::unique_lock lock{shared.mutex()};
+    return shared.emitter.ImageCacheGrowth(ranges);
+}
+
 std::uint64_t Jit::HostFeatures() {
     return static_cast<std::uint64_t>(GetHostFeatures());
 }
 
 std::size_t Jit::LoadPersistentCache(SharedCode& shared, const std::string& path,
                                      const std::uint8_t cache_uuid[16], std::uint64_t build_id,
-                                     std::uint64_t cache_lo, std::uint64_t cache_hi, SharedImage shared_image) {
+                                     std::uint64_t cache_lo, std::uint64_t cache_hi, bool shared_image) {
     std::unique_lock lock{shared.mutex()};
     const size_t n = shared.emitter.LoadPersistentCache(path, cache_uuid, build_id, cache_lo, cache_hi, shared_image);
     if (n) {
         shared.stats.blocks += n;
     }
     return n;
-}
-
-void Jit::DiscardPublishedCode(const std::string& path) {
-    A64EmitX64::DiscardPublishedCode(path);
-}
-
-void Jit::SetTranslationObserver(SharedCode& shared, void (*observer)(void*, std::uint64_t, std::uint64_t), void* arg) {
-    std::unique_lock lock{shared.mutex()};
-    shared.translation_observer = observer;
-    shared.translation_observer_arg = arg;
-}
-
-void Jit::InvalidateSharedCacheRange(SharedCode& shared, std::uint64_t start_address, std::size_t length) {
-    const auto range = boost::icl::discrete_interval<u64>::closed(start_address, start_address + length - 1);
-    std::unique_lock lock{shared.mutex()};
-    // x86sim: bump the generation (every thread drops its whole RSB on its next return) only when a block was
-    // actually unlinked. JavaScriptCore calls sys_icache_invalidate for every code write and patch (thousands
-    // per page load), mostly on freshly written code that was never translated: no RSB entry can point there.
-    // Bumped after the unlink, still under the lock, so a thread seeing the new gen also sees the unlinked blocks.
-    if (shared.emitter.InvalidateCacheRanges(boost::icl::interval_set<u64>{range})) {
-        ++shared.invalidate_gen;
-    }
 }
 
 struct Jit::Impl final {
@@ -308,18 +416,6 @@ public:
         if (!nested) {
             PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
         }
-        // Shared IC invalidate unlinks blocks but does not touch per-thread RSB. Drop stale return
-        // predictions whenever we observe a newer invalidate_gen (monotonic, lock-free read).
-        if (conf.shared_translations && shared) {
-            const u64 gen = shared->invalidate_gen;
-            if (gen != rsb_invalidate_gen) {
-                rsb_invalidate_gen = gen;
-                jit_state.ResetRSB();
-            }
-            jit_state.invalidate_gen_ptr = &shared->invalidate_gen;
-            jit_state.rsb_gen = rsb_invalidate_gen;
-        }
-        jit_state.fd_mask = emitter.FastDispatchMask();  // x86Sim Typing 1: the inline fast dispatch probes
 
         is_executing = true;
         ++run_depth;
@@ -339,16 +435,27 @@ public:
 
         const CodePtr current_code_ptr = [this] {
             // RSB optimization
-            const u32 new_rsb_ptr = (jit_state.rsb_ptr - 1) & A64JitState::RSBPtrMask;
-            if (jit_state.GetUniqueHash() == jit_state.rsb_location_descriptors[new_rsb_ptr]) {
-                jit_state.rsb_ptr = new_rsb_ptr;
-                return reinterpret_cast<CodePtr>(jit_state.rsb_codeptrs[new_rsb_ptr]);
+            if (!conf.shared_translations) {
+                const u32 new_rsb_ptr = (jit_state.rsb_ptr - 1) & A64JitState::RSBPtrMask;
+                if (jit_state.GetUniqueHash() == jit_state.rsb_location_descriptors[new_rsb_ptr]) {
+                    jit_state.rsb_ptr = new_rsb_ptr;
+                    return reinterpret_cast<CodePtr>(jit_state.rsb_codeptrs[new_rsb_ptr]);
+                }
             }
 
             return GetCurrentBlock();
         }();
 
+        // x86Sim shared translations: a nested run (a guest signal handler) may start in the middle of a block of the outer one
+        A64JitState::Spill outer_spill;
+        const bool keep_spill = nested && conf.shared_translations;
+        if (keep_spill) {
+            outer_spill = jit_state.spill;
+        }
         const HaltReason hr = block_of_code.RunCode(&jit_state, current_code_ptr);
+        if (keep_spill) {
+            jit_state.spill = outer_spill;
+        }
 
         if (!nested) {
             PerformRequestedCacheInvalidation(hr);
@@ -386,6 +493,7 @@ public:
             // every thread for seconds and surfaces as BKS/XPC assert failures.
             std::unique_lock lock{shared->mutex()};
             ++shared->invalidate_gen;
+            emitter.UnlinkAll();
             emitter.ClearCache();
             return;
         }
@@ -396,7 +504,7 @@ public:
 
     void InvalidateCacheRange(u64 start_address, size_t length) {
         if (conf.shared_translations) {
-            InvalidateSharedCacheRange(*shared, start_address, length);
+            shared->InvalidateRange(start_address, length);
             return;
         }
         const auto end_address = static_cast<u64>(start_address + length - 1);
@@ -420,6 +528,9 @@ public:
 
     void HaltExecution(HaltReason hr) {
         Atomic::Or(&jit_state.halt_reason, static_cast<u32>(hr));
+        // x86Sim shared translations: calls check only their room on the stack; without any they look at halt_reason
+        // (terminal_handler_call_check). After it: whoever sets the limit reads halt_reason next.
+        __atomic_store_n(&jit_state.call_stack_limit, ~u64(0), __ATOMIC_SEQ_CST);
     }
 
     void ClearHalt(HaltReason hr) {
@@ -586,6 +697,10 @@ public:
         }
         auto it = interp_counts.find(loc.Value());
         if (it == interp_counts.end()) {
+            // Loaded translations need no warming up. Asked once per block: code is loaded before it first runs.
+            if (emitter.CachedBlockWaiting(loc)) {
+                return false;
+            }
             // x86Sim RAM 14: blocks that ran once or twice stay here for good (a UI thread: ~500K, 12 MB of buckets
             // per thread in SpringBoard). Past kInterpCountsMax, forget them: one that comes back runs in the
             // interpreter up to interpret_threshold more times.
@@ -681,7 +796,7 @@ private:
 
     CodePtr GetBlock(IR::LocationDescriptor current_location) {
         // Shared mode: hold the mutex only for map lookup and Emit. IR Translate/opts run unlocked so
-        // other threads can still LookupBlock/Emit. A concurrent Invalidate bumps invalidate_gen; if it
+        // other threads can still LookupBlock/Emit. A concurrent Invalidate is recorded (InvalidatedSince); if it
         // changed while we translated, discard the IR and retry (the map may already have a fresh block).
         std::unique_lock lock{shared->mutex(), std::defer_lock};
         // x86Sim Speed 8: FastDispatch first (re-entry from the run loop after native calls: ~15% of Preferences went
@@ -765,9 +880,12 @@ private:
                 return ep;
             }
             // x86Sim: tiered translation: not translated (the lock-free map just missed): a cold block runs in the
-            // interpreter (InterpThunk, through the stub). No lock: the counts are this thread's.
-            if (conf.interpret_threshold && WantInterpret(current_location, true)) {
-                return InterpStub();
+            // interpreter (InterpThunk, through the stub). No lock: the counts are this thread's. A block that an image
+            // cache or an image region has goes on to the locked path below, which registers it.
+            if (conf.interpret_threshold) {
+                if (WantInterpret(current_location, true)) {
+                    return InterpStub();
+                }
             }
         }
         for (;;) {
@@ -785,13 +903,24 @@ private:
                 }
                 return block->entrypoint;
             }
+            // A block loaded from an image cache file, for code that is mapped: no translation needed.
+            if (conf.shared_translations) {
+                if (const CodePtr ep = emitter.ActivateCachedBlock(current_location)) {
+                    shared->stats.blocks++;
+                    return ep;
+                }
+            }
             const u64 gen_at_miss = conf.shared_translations ? shared->invalidate_gen : 0;
+            const u64 invalidations_at_miss = shared->invalidations;
             if (conf.shared_translations) {
                 lock.unlock();
             }
 
-            timespec t0;
+            timespec t0, c0{};
             clock_gettime(CLOCK_MONOTONIC, &t0);
+            if (count) {
+                clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
+            }
 
             // JIT Compile (unlocked when shared): MemoryReadCode must not need the shared mutex.
             const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
@@ -803,7 +932,7 @@ private:
                         lock.lock();
                         if (auto block = emitter.GetBasicBlock(current_location))
                             return block->entrypoint;
-                        if (shared->invalidate_gen != gen_at_miss) {
+                        if (shared->invalidate_gen != gen_at_miss || shared->InvalidatedSince(invalidations_at_miss, want.PC(), want.PC() + 31)) {
                             lock.unlock();
                             continue;
                         }
@@ -827,13 +956,14 @@ private:
             topts.memory_read_code = get_code;
             topts.fuse_svc_ret = conf.fuse_svc_ret;
             topts.max_side_exits = conf.enable_cycle_counting ? 0 : conf.max_side_exits;
+            topts.side_exits_forward_only = conf.side_exits_forward_only;
             topts.side_exit_stop_pc = conf.inline_objc_msgsend;
             IR::Block ir_block = A64::Translate(A64::LocationDescriptor{current_location}, get_code, topts);
             Optimization::PolyfillPass(ir_block, polyfill_options);
             Optimization::A64CallbackConfigPass(ir_block, conf);
             Optimization::NamingPass(ir_block);
-            // Also with check_halt_on_memory_access: the pass keeps every register write before a guest memory access,
-            // so the state is complete when an access stops the block.
+            // The pass keeps every register write that comes before a memory access (it may fault), so the guest state is
+            // exact at the access, which is what check_halt_on_memory_access needs when an access halts.
             if (conf.HasOptimization(OptimizationFlag::GetSetElimination)) {
                 Optimization::A64GetSetElimination(ir_block);
                 Optimization::DeadCodeElimination(ir_block);
@@ -855,9 +985,19 @@ private:
 #endif
             const size_t guest_instructions = ir_block.CycleCount();
 
+            u64 lock_ns = 0;
             if (conf.shared_translations) {
-                lock.lock();
-                if (shared->invalidate_gen != gen_at_miss) {
+                if (count) {
+                    timespec l0, l1;
+                    clock_gettime(CLOCK_MONOTONIC, &l0);
+                    lock.lock();
+                    clock_gettime(CLOCK_MONOTONIC, &l1);
+                    lock_ns = Ns(l1) - Ns(l0);
+                } else {
+                    lock.lock();
+                }
+                if (shared->invalidate_gen != gen_at_miss ||
+                    shared->InvalidatedSince(invalidations_at_miss, A64::LocationDescriptor{ir_block.Location()}.PC(), A64::LocationDescriptor{ir_block.EndLocation()}.PC() - 1)) {
                     // Memory may have changed; another thread may already have a valid block.
                     lock.unlock();
                     continue;
@@ -895,14 +1035,22 @@ private:
             const CodePtr entrypoint = emitter.Emit(ir_block).entrypoint;
             timespec t1;
             clock_gettime(CLOCK_MONOTONIC, &t1);
-            if (shared->translation_observer) {
-                shared->translation_observer(shared->translation_observer_arg, A64::LocationDescriptor{current_location}.PC(), current_location.Value());
-            }
             shared->stats.blocks++;
             shared->stats.guest_instructions += guest_instructions;
             shared->stats.code_bytes += block_of_code.getCurr<const u8*>() - start_code;
-            shared->stats.translate_ns += (t1.tv_sec - t0.tv_sec) * 1000000000ull + t1.tv_nsec - t0.tv_nsec;
+            shared->stats.translate_ns += Ns(t1) - Ns(t0);
+            if (count) {
+                timespec c1;
+                clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
+                shared->stats.translate_cpu_ns += Ns(c1) - Ns(c0);
+                // A retry or a block another thread emitted contributes neither wall nor CPU time.
+                shared->stats.translate_lock_ns += lock_ns;
+            }
             LiveBin(A64::LocationDescriptor{current_location}.PC(), guest_instructions, block_of_code.getCurr<const u8*>() - start_code);
+            if (conf.shared_translations && conf.code_cache_low_water && block_of_code.SpaceRemaining() < conf.code_cache_low_water) {
+                // The embedder resets the cache once every Jit on it has stopped (Jit::ResetCode).
+                HaltExecution(conf.code_cache_low_halt);
+            }
             return entrypoint;
         }
     }
@@ -931,7 +1079,6 @@ private:
 
     bool is_executing = false;
     size_t run_depth = 0;
-    u64 rsb_invalidate_gen = 0;  // last shared->invalidate_gen we ResetRSB'd for
 
     // x86Sim Perf 1: a small direct-mapped cache in front of FastDispatchProbe, one per Jit (= per guest thread, so
     // no locking). GetBlock runs on every re-entry from the run loop (each native call returns through it) and on the
@@ -957,6 +1104,7 @@ public:
         return on;
     }
     static void Count(u64& c) { __atomic_fetch_add(&c, 1, __ATOMIC_RELAXED); }
+    static u64 Ns(const timespec& t) { return static_cast<u64>(t.tv_sec) * 1000000000ull + static_cast<u64>(t.tv_nsec); }
     u64 CurrentPC() const { return jit_state.pc; }
     Jit::SharedStats& SharedStatsRef() {
         static Jit::SharedStats unshared;

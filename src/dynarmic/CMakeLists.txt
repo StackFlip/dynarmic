@@ -213,7 +213,6 @@ if ("A64" IN_LIST DYNARMIC_FRONTENDS)
         frontend/A64/translate/impl/floating_point_conditional_select.cpp
         frontend/A64/translate/impl/floating_point_conversion_fixed_point.cpp
         frontend/A64/translate/impl/floating_point_conversion_integer.cpp
-        frontend/A64/translate/impl/floating_point_conversion_javascript.cpp
         frontend/A64/translate/impl/floating_point_data_processing_one_register.cpp
         frontend/A64/translate/impl/floating_point_data_processing_three_register.cpp
         frontend/A64/translate/impl/floating_point_data_processing_two_register.cpp
@@ -342,6 +341,7 @@ if ("x86_64" IN_LIST ARCHITECTURE)
             backend/x64/a64_interp.h
             backend/x64/a64_emit_x64.h
             backend/x64/a64_emit_x64_memory.cpp
+            backend/x64/a64_image_cache.cpp
             backend/x64/a64_interface.cpp
             backend/x64/a64_jitstate.cpp
             backend/x64/a64_jitstate.h

@@ -1,0 +1,1471 @@
+/* Copyright (C) 2026 Lubos Dolezel
+ * SPDX-License-Identifier: 0BSD
+ */
+
+// Image cache: translations of guest code that comes from files, written by one process and loaded by later ones.
+//
+// A file holds a copy of the translation cache's code from its first byte, with every block that is not saved filled
+// with int3, so a loaded file goes back to the same offsets and every rel32 inside the code and into the prelude stays
+// valid. What depends on this process's addresses is listed in the file and fixed up on load: 64-bit immediates
+// (reloc_entries), fastmem fault sites with their fallbacks, and block link sites (saved unlinked, linked again when the
+// blocks are activated). Loaded blocks are not reachable until the embedder activates their guest range, so code at an
+// address is only used once the embedder has checked that the same file is mapped there again.
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <mcl/scope_exit.hpp>
+
+#include "dynarmic/backend/x64/a64_emit_x64.h"
+#include "dynarmic/backend/x64/block_of_code.h"
+
+namespace Dynarmic::Backend::X64 {
+
+namespace {
+
+constexpr char kMagic[8] = {'A', '6', '4', 'I', 'M', 'G', '0', '2'};
+
+struct Header {
+    char magic[8];
+    u8 key[16];
+    u64 build_id;
+    u64 host_features;
+    u64 prelude_size;
+    u64 layout_hash;
+    u64 code_size;
+    u64 const_pool_used;
+    u64 old_bases[static_cast<size_t>(A64EmitX64::RelocKind::Count)];
+    u64 n_blocks, n_relocs, n_fastmem, n_links, n_markers, n_restarts, n_extents;
+    u64 payload_hash;  // of everything after the header
+    u64 header_hash;   // of the header up to this field
+};
+
+struct FileBlock {
+    u64 desc;
+    u32 off, size, guest_bytes, pad;
+};
+static_assert(sizeof(FileBlock) == 24);
+u64 RegionPC(const A64EmitX64::RegionBlock& b) {
+    return A64::LocationDescriptor{IR::LocationDescriptor{b.desc}}.PC();
+}
+u64 FilePC(const FileBlock& b) {
+    return A64::LocationDescriptor{IR::LocationDescriptor{b.desc}}.PC();
+}
+
+// Code the file holds, sorted by offset. The code cache also has the code of blocks that are not saved, often more than
+// that of the others: those parts are left out of the file and stay untouched when it is loaded.
+struct FileExtent {
+    u32 off, size;
+};
+static_assert(sizeof(FileExtent) == 8);
+
+struct FileReloc {
+    u32 off;
+    u8 kind, pad[3];
+};
+static_assert(sizeof(FileReloc) == 8);
+
+// A fastmem fault site. kind 0-2: the fault calls the read, write or exclusive write fallback for (ordered, bitsize,
+// vaddr_idx, value_idx) and resumes at resume_off; kind 3: an inline atomic that restarts, whose fault calls the
+// block's own stub at resume_off.
+enum : u8 { kFallbackRead = 0, kFallbackWrite = 1, kFallbackExclusiveWrite = 2, kRestartStub = 3 };
+struct FileFastmem {
+    u32 fault_off, resume_off;
+    u8 kind, ordered;
+    u16 bitsize;
+    u8 vaddr_idx, value_idx, pad[2];
+};
+static_assert(sizeof(FileFastmem) == 16);
+
+// The 4-byte displacement of a jump or call to the block for target. stub: where it goes unlinked, from the site.
+struct FileLink {
+    u64 target;
+    u32 site_off;
+    s32 stub;
+};
+static_assert(sizeof(FileLink) == 16);
+
+// fastmem_recompile_markers entry: a fault at site_off retranslates block_desc without fastmem for instruction inst.
+struct FileMarker {
+    u32 site_off, inst;
+    u64 block_desc;
+};
+static_assert(sizeof(FileMarker) == 16);
+
+// atomic_restart_sites entry
+struct FileRestart {
+    u32 site_off, pad;
+    u64 block_desc, instruction_desc;
+};
+static_assert(sizeof(FileRestart) == 24);
+
+// Detects truncated and damaged files (not tampering: the files have the trust of the directory they are in).
+u64 Hash(const u8* p, size_t n, u64 h = 0x6a09e667f3bcc908ull) {
+    const auto mix = [&h](u64 w) {
+        h = (h ^ w) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 31;
+    };
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        u64 w;
+        std::memcpy(&w, p + i, 8);
+        mix(w);
+    }
+    u64 tail = 0;
+    std::memcpy(&tail, p + i, n - i);
+    mix(tail ^ (static_cast<u64>(n) << 56));
+    return h;
+}
+
+void MixInto(u64& h, u64 v) {
+    h = (h ^ v) * 0x100000001b3ull;
+    h ^= h >> 29;
+}
+
+// Sends a link in a copy of the code to its stub.
+template<typename L>
+void UnlinkIn(u8* slab, const L& l) {
+    const s32 to_stub = l.stub - 4;
+    std::memcpy(slab + l.site_off, &to_stub, 4);
+}
+
+template<typename T>
+bool Take(const u8*& p, const u8* end, std::vector<T>& out, u64 n) {
+    if (n > static_cast<u64>(end - p) / sizeof(T)) {
+        return false;
+    }
+    out.resize(static_cast<size_t>(n));
+    std::memcpy(out.data(), p, static_cast<size_t>(n) * sizeof(T));
+    p += n * sizeof(T);
+    return true;
+}
+
+}  // namespace
+
+// Offsets from the start of the code of every prelude routine that translated code calls or jumps to with a rel32.
+// The prelude's size and layout can differ between processes (near and far calls to host functions); a file is only
+// loaded where these offsets are the same.
+u64 A64EmitX64::PreludeLayoutHash() const {
+    const u64 begin = reinterpret_cast<u64>(code.GetCodeBegin());
+    u64 h = 0xcbf29ce484222325ull;
+    const auto add = [&](const void* p) { MixInto(h, reinterpret_cast<u64>(p) - begin); };
+    for (const auto* map : {&read_fallbacks, &write_fallbacks, &exclusive_write_fallbacks}) {
+        MixInto(h, map->size());
+        for (const auto& [key, fn] : *map) {
+            add(reinterpret_cast<const void*>(fn));
+        }
+    }
+    add(reinterpret_cast<const void*>(memory_read_128));
+    add(reinterpret_cast<const void*>(memory_write_128));
+    add(reinterpret_cast<const void*>(memory_exclusive_write_128));
+    add(terminal_handler_pop_rsb_hint);
+    add(terminal_handler_fast_dispatch_hint);
+    add(terminal_handler_store_pc_dispatch);
+    add(terminal_handler_call_stack_miss);
+    add(terminal_handler_br_check);
+    add(terminal_handler_call_check);
+    add(code.GetReturnFromRunCodeAddress());
+    add(code.GetForceReturnFromRunCodeAddress());
+    add(code.GetConstantPoolData());
+    if (image_slots) {
+        add(image_slots);
+    }
+    MixInto(h, code.GetConstantPoolTotalBytes());
+    MixInto(h, fast_dispatch_table_size);
+    return h;
+}
+
+void A64EmitX64::ClearImageCache() {
+    cached_index.store(nullptr, std::memory_order_release);
+    cached_indexes.clear();
+    cached_blocks.clear();
+    cached_blocks.shrink_to_fit();
+    cached_links.clear();
+    cached_links.shrink_to_fit();
+    cached_max_guest_bytes = 0;
+    cached_armed = 0;
+    image_cache_growth = 0;
+    image_cache_end = 0;
+}
+
+// What a thread needs to find out without the lock whether a loaded block is there for some code
+// (CachedBlockWaiting). The tables do not move once they are loaded; the list of them is published again when one is
+// added, and an old one is kept until ClearCache, when no thread runs on this cache.
+void A64EmitX64::PublishCachedIndex() {
+    auto index = std::make_unique<CachedIndex>();
+    index->regions.reserve(regions_by_guest.size());
+    for (const auto& [guest_lo, i] : regions_by_guest) {
+        const LoadedRegion& r = loaded_regions[i];
+        index->regions.push_back({r.guest_lo, r.guest_hi, r.blocks, r.n_blocks, r.state.data()});
+    }
+    index->blocks = cached_blocks.data();
+    index->n_blocks = cached_blocks.size();
+    cached_index.store(index.get(), std::memory_order_release);
+    cached_indexes.push_back(std::move(index));
+}
+
+bool A64EmitX64::CachedBlockWaiting(IR::LocationDescriptor location) const {
+    const CachedIndex* const index = cached_index.load(std::memory_order_acquire);
+    if (!index) {
+        return false;
+    }
+    const u64 pc = A64::LocationDescriptor{location}.PC();
+    const auto r = std::upper_bound(index->regions.begin(), index->regions.end(), pc, [](u64 v, const CachedIndex::Region& x) { return v < x.guest_lo; });
+    if (r != index->regions.begin() && pc < std::prev(r)->guest_hi) {
+        const auto& region = *std::prev(r);
+        const RegionBlock* const end = region.blocks + region.n_blocks;
+        const RegionBlock* b = std::lower_bound(region.blocks, end, pc, [](const RegionBlock& x, u64 v) { return RegionPC(x) < v; });
+        for (; b != end && RegionPC(*b) == pc; ++b) {
+            if (b->desc == location.Value() && __atomic_load_n(&region.state[b - region.blocks], __ATOMIC_RELAXED) == CachedBlock::Armed) {
+                return true;
+            }
+        }
+    }
+    const CachedBlock* const end = index->blocks + index->n_blocks;
+    const CachedBlock* b = std::lower_bound(index->blocks, end, pc, [](const CachedBlock& x, u64 v) { return CachedPC(x) < v; });
+    for (; b != end && CachedPC(*b) == pc; ++b) {
+        if (b->desc == location.Value()) {
+            return __atomic_load_n(&b->state, __ATOMIC_RELAXED) == CachedBlock::Armed;
+        }
+    }
+    return false;
+}
+
+void A64EmitX64::DiscardCachedRange(u64 lo, u64 hi) {
+    DropCachedBlocks(lo, hi, false, nullptr);
+}
+
+// Loaded blocks whose code overlaps [lo, hi) are not registered on lookup any more. The registered ones, which are in
+// these tables and not in block_ranges, are added to registered (when given) for the caller to unregister.
+void A64EmitX64::DropCachedBlocks(u64 lo, u64 hi, bool armed_only, tsl::robin_set<IR::LocationDescriptor>* registered) {
+    if (lo >= hi) {
+        return;
+    }
+    for (auto& r : loaded_regions) {
+        if (hi <= r.guest_lo || lo >= r.guest_hi) {
+            continue;
+        }
+        const u64 from = lo > r.max_guest_bytes ? lo - r.max_guest_bytes : 0;
+        const RegionBlock* b = std::lower_bound(r.blocks, r.blocks + r.n_blocks, from, [](const RegionBlock& x, u64 pc) { return RegionPC(x) < pc; });
+        for (; b != r.blocks + r.n_blocks && RegionPC(*b) < hi; ++b) {
+            if (RegionPC(*b) + b->guest_bytes <= lo) {
+                continue;
+            }
+            u8& state = r.state[static_cast<size_t>(b - r.blocks)];
+            if (state == CachedBlock::Armed) {
+                __atomic_store_n(&state, CachedBlock::Dropped, __ATOMIC_RELAXED);
+                cached_armed--;
+            } else if (state == CachedBlock::Pending && !armed_only) {
+                state = CachedBlock::Dropped;
+            } else if (state == CachedBlock::Active && registered) {
+                state = CachedBlock::Dropped;
+                registered->insert(IR::LocationDescriptor{b->desc});
+            }
+        }
+    }
+    if (cached_blocks.empty()) {
+        return;
+    }
+    // A block [pc, pc + guest_bytes) overlaps [lo, hi) when pc < hi and pc + guest_bytes > lo.
+    const u64 from = lo > cached_max_guest_bytes ? lo - cached_max_guest_bytes : 0;
+    auto it = std::lower_bound(cached_blocks.begin(), cached_blocks.end(), from, [](const CachedBlock& b, u64 pc) { return CachedPC(b) < pc; });
+    for (; it != cached_blocks.end() && CachedPC(*it) < hi; ++it) {
+        if (CachedPC(*it) + it->guest_bytes <= lo) {
+            continue;
+        }
+        if (it->state == CachedBlock::Armed) {
+            __atomic_store_n(&it->state, CachedBlock::Dropped, __ATOMIC_RELAXED);
+            cached_armed--;
+        } else if (it->state == CachedBlock::Pending && !armed_only) {
+            it->state = CachedBlock::Dropped;
+        } else if (it->state == CachedBlock::Active && registered) {
+            it->state = CachedBlock::Dropped;
+            registered->insert(IR::LocationDescriptor{it->desc});
+        }
+    }
+}
+
+static bool InRanges(const std::vector<std::pair<u64, u64>>& ranges, u64 pc) {
+    const auto it = std::upper_bound(ranges.begin(), ranges.end(), pc, [](u64 v, const std::pair<u64, u64>& r) { return v < r.first; });
+    return it != ranges.begin() && pc < std::prev(it)->second;
+}
+
+u64 A64EmitX64::ImageCacheGrowth(const std::vector<std::pair<u64, u64>>& ranges) const {
+    const u64 begin = std::max(image_cache_end, reinterpret_cast<u64>(code.GetCodeBegin()));
+    const u64 end = reinterpret_cast<u64>(code.MainCodeEnd());
+    u64 n = 0;
+    for (const auto& [loc, bd] : block_descriptors) {
+        const u64 ep = reinterpret_cast<u64>(bd.entrypoint);
+        n += bd.persistable && ep >= begin && ep + bd.size <= end && InRanges(ranges, A64::LocationDescriptor{loc}.PC());
+    }
+    return n;
+}
+
+size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, const std::vector<std::pair<u64, u64>>& ranges) {
+    if (!code.HostCallStack()) {
+        return 0;  // links can only be written out unlinked when they are the shared kind
+    }
+    const auto in_ranges = [&ranges](u64 pc) { return InRanges(ranges, pc); };
+
+    struct Candidate {
+        u64 desc;
+        u32 off, size, guest_bytes;
+        bool keep;
+    };
+    std::vector<Candidate> cands;
+    std::vector<FileFastmem> fms;
+    std::vector<std::pair<u32, FileLink>> links;  // (candidate, link)
+    std::vector<FileReloc> relocs;
+    std::vector<FileMarker> markers;
+    std::vector<FileRestart> restarts;
+    std::vector<FileExtent> extents;
+    std::vector<u8> payload, pool;
+    Header hdr{};
+
+    {
+        std::unique_lock lock{shared_mutex};
+        const u8* begin = static_cast<const u8*>(code.GetCodeBegin());
+        const u8* end = code.MainCodeEnd();
+        if (!begin || end <= begin) {
+            return 0;
+        }
+        const u64 begin_u = reinterpret_cast<u64>(begin);
+        const u64 code_size = static_cast<u64>(end - begin);
+        if (code_size > 0xFFFFFFFFu) {
+            return 0;
+        }
+
+        for (const auto& [loc, bd] : block_descriptors) {
+            const u64 ep = reinterpret_cast<u64>(bd.entrypoint);
+            const u64 pc = A64::LocationDescriptor{loc}.PC();
+            if (!bd.persistable || ep < begin_u || ep + bd.size > begin_u + code_size || !in_ranges(pc)) {
+                continue;
+            }
+            cands.push_back({loc.Value(), static_cast<u32>(ep - begin_u), bd.size, std::max<u32>(bd.guest_bytes, 4), true});
+        }
+        for (const auto& b : cached_blocks) {
+            if ((b.state == CachedBlock::Pending || b.state == CachedBlock::Armed) && in_ranges(CachedPC(b)) && !InImageRegion(b.desc) &&
+                b.ep >= begin_u && b.ep + b.size <= begin_u + code_size &&
+                !block_descriptors.count(IR::LocationDescriptor{b.desc})) {
+                cands.push_back({b.desc, static_cast<u32>(b.ep - begin_u), b.size, b.guest_bytes, true});
+            }
+        }
+        if (cands.empty()) {
+            return 0;
+        }
+        std::sort(cands.begin(), cands.end(), [](const Candidate& a, const Candidate& b) { return a.off < b.off; });
+        // The candidate whose code holds [off, off + len), or -1.
+        const auto find = [&cands](u64 off, u64 len) -> ptrdiff_t {
+            const auto it = std::upper_bound(cands.begin(), cands.end(), off, [](u64 o, const Candidate& c) { return o < c.off; });
+            if (it == cands.begin()) {
+                return -1;
+            }
+            const auto& c = *std::prev(it);
+            return off + len <= u64(c.off) + c.size ? std::prev(it) - cands.begin() : -1;
+        };
+
+        // Fastmem sites. A block with a site the file cannot describe is not saved: a fault there would find no
+        // fallback in the loading process.
+        struct Keyed {
+            u8 kind;
+            std::tuple<bool, size_t, int, int> key;
+        };
+        tsl::robin_map<u64, Keyed> by_callback;
+        for (u8 kind = 0; kind < 3; kind++) {
+            const auto& map = kind == 0 ? read_fallbacks : kind == 1 ? write_fallbacks : exclusive_write_fallbacks;
+            for (const auto& [k, fn] : map) {
+                by_callback.emplace(reinterpret_cast<u64>(fn), Keyed{kind, k});
+            }
+        }
+        std::vector<std::pair<u32, FileFastmem>> fm_sites;
+        const auto save_fm = [&](u64 rip, const FastmemPatchInfo& info) {
+            if (rip < begin_u || rip >= begin_u + code_size) {
+                return;
+            }
+            const ptrdiff_t c = find(rip - begin_u, 1);
+            if (c < 0) {
+                return;
+            }
+            FileFastmem e{};
+            e.fault_off = static_cast<u32>(rip - begin_u);
+            const auto& cand = cands[static_cast<size_t>(c)];
+            if (info.resume_rip < begin_u + cand.off || info.resume_rip > begin_u + cand.off + cand.size) {
+                cands[static_cast<size_t>(c)].keep = false;
+                return;
+            }
+            e.resume_off = static_cast<u32>(info.resume_rip - begin_u);
+            if (const auto it = by_callback.find(info.callback); it != by_callback.end()) {
+                e.kind = it->second.kind;
+                e.ordered = std::get<0>(it->second.key);
+                e.bitsize = static_cast<u16>(std::get<1>(it->second.key));
+                e.vaddr_idx = static_cast<u8>(std::get<2>(it->second.key));
+                e.value_idx = static_cast<u8>(std::get<3>(it->second.key));
+            } else if (info.callback == info.resume_rip && FindAtomicRestart(rip)) {
+                e.kind = kRestartStub;
+            } else {
+                cands[static_cast<size_t>(c)].keep = false;
+                return;
+            }
+            fm_sites.push_back({static_cast<u32>(c), e});
+        };
+        fastmem_patch_info.ForEach(save_fm);
+        fastmem_patch_info.ForEachStatic(save_fm);
+        fastmem_patch_info.ForEachLoaded(save_fm);
+
+        std::vector<std::pair<u32, FileMarker>> marker_sites;
+        for (const auto& [rip, marker] : fastmem_recompile_markers) {
+            if (rip < begin_u || rip >= begin_u + code_size) {
+                continue;
+            }
+            if (const ptrdiff_t c = find(rip - begin_u, 1); c >= 0) {
+                marker_sites.push_back({static_cast<u32>(c), FileMarker{static_cast<u32>(rip - begin_u), std::get<1>(marker), std::get<0>(marker).Value()}});
+            }
+        }
+        for (const auto& m : loaded_markers) {
+            const u64 rip = loaded_sites_base + m.site_off;
+            if (rip < begin_u || rip >= begin_u + code_size || fastmem_recompile_markers.count(rip)) {
+                continue;
+            }
+            if (const ptrdiff_t c = find(rip - begin_u, 1); c >= 0) {
+                marker_sites.push_back({static_cast<u32>(c), FileMarker{static_cast<u32>(rip - begin_u), m.inst, m.block_desc}});
+            }
+        }
+        std::vector<std::pair<u32, FileRestart>> restart_sites;
+        for (const auto& [rip, r] : atomic_restart_sites) {
+            if (rip < begin_u || rip >= begin_u + code_size) {
+                continue;
+            }
+            if (const ptrdiff_t c = find(rip - begin_u, 1); c >= 0) {
+                restart_sites.push_back({static_cast<u32>(c), FileRestart{static_cast<u32>(rip - begin_u), 0, r.first.Value(), r.second.Value()}});
+            }
+        }
+        for (const auto& r : loaded_restarts) {
+            const u64 rip = loaded_sites_base + r.site_off;
+            if (rip < begin_u || rip >= begin_u + code_size || atomic_restart_sites.count(rip)) {
+                continue;
+            }
+            if (const ptrdiff_t c = find(rip - begin_u, 1); c >= 0) {
+                restart_sites.push_back({static_cast<u32>(c), FileRestart{static_cast<u32>(rip - begin_u), 0, r.block_desc, r.instruction_desc}});
+            }
+        }
+
+        // Link sites: of registered blocks in patch_information, of loaded blocks not registered yet in
+        // cached_links.
+        const auto save_link = [&](u64 target, u64 site, s32 stub) {
+            if (site < begin_u || site + 4 > begin_u + code_size) {
+                return ptrdiff_t{-1};
+            }
+            const ptrdiff_t c = find(site - begin_u, 4);
+            if (c >= 0) {
+                links.push_back({static_cast<u32>(c), FileLink{target, static_cast<u32>(site - begin_u), stub}});
+            }
+            return c;
+        };
+        patch_information.ForEach([&](u64 target, PatchInformation::Kind kind, CodePtr site, s32 stub) {
+            if (kind == PatchInformation::REL32) {
+                save_link(target, reinterpret_cast<u64>(site), stub);
+            }
+        });
+        for (const auto& l : cached_links) {
+            // a registered block's sites are in patch_information already (an activated block's too)
+            if (const ptrdiff_t c = save_link(l.target, l.site, l.stub); c >= 0 && block_descriptors.count(IR::LocationDescriptor{cands[static_cast<size_t>(c)].desc})) {
+                links.pop_back();
+            }
+        }
+
+        const auto kept = [&cands](u32 c) { return cands[c].keep; };
+        // Uninitialised: only the parts that are written take memory.
+        const std::unique_ptr<u8[]> slab{new u8[static_cast<size_t>(code_size)]};
+        const auto keep_code = [&](const u8* from, size_t size) {
+            std::memcpy(slab.get() + (from - begin), from, size);
+            extents.push_back({static_cast<u32>(from - begin), static_cast<u32>(size)});
+        };
+        size_t n_blocks = 0;
+        for (const auto& c : cands) {
+            if (c.keep) {
+                keep_code(begin + c.off, c.size);
+                n_blocks++;
+            }
+        }
+        if (!n_blocks) {
+            return 0;
+        }
+        // and what the blocks have in the pages for rarely run code
+        for (const auto& [c, l] : links) {
+            if (kept(c)) {
+                const auto [from, to] = ColdCode(begin + l.site_off + l.stub);
+                keep_code(from, static_cast<size_t>(to - from));
+            }
+        }
+
+        // Relocations of the saved code (by the offset of their immediate).
+        tsl::robin_map<u32, size_t> reloc_at;
+        for (const auto& r : reloc_entries) {
+            if (u64(r.offset) + 8 > code_size) {
+                continue;
+            }
+            const ptrdiff_t c = find(r.offset, 8);
+            if (c >= 0 && kept(static_cast<u32>(c)) && !reloc_at.count(r.offset)) {
+                reloc_at.emplace(r.offset, relocs.size());
+                relocs.push_back(FileReloc{r.offset, static_cast<u8>(r.kind), {}});
+            }
+        }
+        // Every link goes out unlinked: to its stub, which sends it to the dispatcher.
+        std::vector<FileLink> out_links;
+        for (const auto& [c, l] : links) {
+            if (kept(c)) {
+                UnlinkIn(slab.get(), l);
+                out_links.push_back(l);
+            }
+        }
+
+        std::vector<FileBlock> blocks;
+        for (const auto& c : cands) {
+            if (c.keep) {
+                blocks.push_back(FileBlock{c.desc, c.off, c.size, c.guest_bytes, 0});
+            }
+        }
+        // In the order the loader keeps them, so that it need not sort them.
+        std::sort(blocks.begin(), blocks.end(), [](const FileBlock& a, const FileBlock& b) { return FilePC(a) < FilePC(b); });
+        std::sort(out_links.begin(), out_links.end(), [](const FileLink& a, const FileLink& b) { return a.site_off < b.site_off; });
+        for (const auto& [c, e] : fm_sites) {
+            if (kept(c)) {
+                fms.push_back(e);
+            }
+        }
+        std::sort(fms.begin(), fms.end(), [](const FileFastmem& a, const FileFastmem& b) { return a.fault_off < b.fault_off; });
+        for (const auto& [c, m] : marker_sites) {
+            if (kept(c)) {
+                markers.push_back(m);
+            }
+        }
+        for (const auto& [c, r] : restart_sites) {
+            if (kept(c)) {
+                restarts.push_back(r);
+            }
+        }
+
+        pool.resize(code.GetConstantPoolUsedBytes());
+        std::memcpy(pool.data(), code.GetConstantPoolData(), pool.size());
+
+        std::memcpy(hdr.magic, kMagic, 8);
+        std::memcpy(hdr.key, key, 16);
+        hdr.build_id = build_id;
+        hdr.host_features = static_cast<u64>(GetHostFeatures());
+        hdr.prelude_size = begin_u - reinterpret_cast<u64>(code.getCode());
+        hdr.layout_hash = PreludeLayoutHash();
+        hdr.code_size = code_size;
+        hdr.const_pool_used = pool.size();
+        hdr.old_bases[static_cast<size_t>(RelocKind::CodeBegin)] = begin_u;
+        hdr.old_bases[static_cast<size_t>(RelocKind::ReturnFromRun)] = reinterpret_cast<u64>(code.GetReturnFromRunCodeAddress());
+        hdr.old_bases[static_cast<size_t>(RelocKind::ForceReturn)] = reinterpret_cast<u64>(code.GetForceReturnFromRunCodeAddress());
+        hdr.old_bases[static_cast<size_t>(RelocKind::TermFastDispatch)] = reinterpret_cast<u64>(terminal_handler_fast_dispatch_hint);
+        hdr.old_bases[static_cast<size_t>(RelocKind::TermPopRSB)] = reinterpret_cast<u64>(terminal_handler_pop_rsb_hint);
+        hdr.old_bases[static_cast<size_t>(RelocKind::FastDispatchTable)] = reinterpret_cast<u64>(fast_dispatch_table.near);
+        hdr.old_bases[static_cast<size_t>(RelocKind::ObjcHitCounter)] = reinterpret_cast<u64>(conf.inline_objc_hit_counter);
+        hdr.old_bases[static_cast<size_t>(RelocKind::ObjcMissCounter)] = reinterpret_cast<u64>(conf.inline_objc_miss_counter);
+        hdr.old_bases[static_cast<size_t>(RelocKind::CallbackThis)] = reinterpret_cast<u64>(conf.callbacks);
+        hdr.n_blocks = blocks.size();
+        hdr.n_relocs = relocs.size();
+        hdr.n_fastmem = fms.size();
+        hdr.n_links = out_links.size();
+        hdr.n_markers = markers.size();
+        hdr.n_restarts = restarts.size();
+
+        // One extent for parts next to each other, or nearly
+        std::sort(extents.begin(), extents.end(), [](const FileExtent& a, const FileExtent& b) { return a.off < b.off; });
+        size_t n_extents = 0;
+        u64 stored = 0;
+        for (const auto& e : extents) {
+            if (e.size == 0) {
+                continue;
+            }
+            if (n_extents) {
+                auto& last = extents[n_extents - 1];
+                const u64 last_end = u64{last.off} + last.size, e_end = u64{e.off} + e.size;
+                if (e.off <= last_end + 64) {
+                    if (e.off > last_end) {
+                        std::memset(slab.get() + last_end, 0xCC, static_cast<size_t>(e.off - last_end));
+                    }
+                    if (e_end > last_end) {
+                        last.size = static_cast<u32>(e_end - last.off);
+                        stored += e_end - last_end;
+                    }
+                    continue;
+                }
+            }
+            stored += e.size;
+            extents[n_extents++] = e;
+        }
+        extents.resize(n_extents);
+        hdr.n_extents = n_extents;
+
+        // The payload, in file order (the lock is no longer needed for it, but it is cheap compared to the write).
+        const auto put = [&payload](const void* p, size_t n) {
+            payload.insert(payload.end(), static_cast<const u8*>(p), static_cast<const u8*>(p) + n);
+        };
+        payload.reserve(blocks.size() * sizeof(FileBlock) + static_cast<size_t>(stored) + pool.size() + (1 << 20));
+        put(blocks.data(), blocks.size() * sizeof(FileBlock));
+        put(relocs.data(), relocs.size() * sizeof(FileReloc));
+        put(fms.data(), fms.size() * sizeof(FileFastmem));
+        put(out_links.data(), out_links.size() * sizeof(FileLink));
+        put(markers.data(), markers.size() * sizeof(FileMarker));
+        put(restarts.data(), restarts.size() * sizeof(FileRestart));
+        put(extents.data(), extents.size() * sizeof(FileExtent));
+        for (const auto& e : extents) {
+            put(slab.get() + e.off, e.size);
+        }
+        put(pool.data(), pool.size());
+        image_cache_end = begin_u + code_size;
+    }
+
+    hdr.payload_hash = Hash(payload.data(), payload.size());
+    hdr.header_hash = Hash(reinterpret_cast<const u8*>(&hdr), offsetof(Header, header_hash));
+    if (std::fwrite(&hdr, sizeof hdr, 1, f) != 1 || std::fwrite(payload.data(), 1, payload.size(), f) != payload.size()) {
+        return 0;
+    }
+    return sizeof hdr + payload.size();
+}
+
+size_t A64EmitX64::LoadImageCache(const u8* data, size_t size, const u8 key[16], u64 build_id) {
+    // One file per emitter: the loaded side tables are a single sorted array each.
+    if (!code.HostCallStack() || size < sizeof(Header) || fastmem_patch_info.loaded_size() || !loaded_markers.empty() ||
+        !loaded_restarts.empty()) {
+        return 0;
+    }
+    Header hdr;
+    std::memcpy(&hdr, data, sizeof hdr);
+    if (std::memcmp(hdr.magic, kMagic, 8) != 0 || std::memcmp(hdr.key, key, 16) != 0 || hdr.build_id != build_id ||
+        hdr.host_features != static_cast<u64>(GetHostFeatures()) ||
+        hdr.header_hash != Hash(reinterpret_cast<const u8*>(&hdr), offsetof(Header, header_hash))) {
+        return 0;
+    }
+    const u8* p = data + sizeof hdr;
+    const u8* const end = data + size;
+    if (hdr.payload_hash != Hash(p, static_cast<size_t>(end - p))) {
+        return 0;
+    }
+    std::vector<FileBlock> blocks;
+    std::vector<FileReloc> relocs;
+    std::vector<FileFastmem> fms;
+    std::vector<FileLink> links;
+    std::vector<FileMarker> markers;
+    std::vector<FileRestart> restarts;
+    std::vector<FileExtent> extents;
+    if (!Take(p, end, blocks, hdr.n_blocks) || !Take(p, end, relocs, hdr.n_relocs) || !Take(p, end, fms, hdr.n_fastmem) ||
+        !Take(p, end, links, hdr.n_links) || !Take(p, end, markers, hdr.n_markers) || !Take(p, end, restarts, hdr.n_restarts) || !Take(p, end, extents, hdr.n_extents)) {
+        return 0;
+    }
+    u64 stored = 0, extent_end = 0;
+    for (const auto& e : extents) {
+        if (e.off < extent_end || e.size == 0) {
+            return 0;
+        }
+        extent_end = u64{e.off} + e.size;
+        stored += e.size;
+    }
+    if (extent_end > hdr.code_size || stored > static_cast<u64>(end - p) || hdr.const_pool_used != static_cast<u64>(end - p) - stored) {
+        return 0;
+    }
+    const u8* const file_code = p;
+    const u8* const file_pool = p + stored;
+
+    std::unique_lock lock{shared_mutex};
+    u8* const begin = const_cast<u8*>(static_cast<const u8*>(code.GetCodeBegin()));
+    // Only into an empty cache: the code goes back to the offsets it had.
+    if (code.getCurr<const u8*>() != begin || !block_descriptors.empty() || !cached_blocks.empty() ||
+        hdr.prelude_size != reinterpret_cast<u64>(begin) - reinterpret_cast<u64>(code.getCode()) ||
+        hdr.layout_hash != PreludeLayoutHash() || hdr.code_size > code.SpaceRemaining() / 2 ||
+        hdr.const_pool_used > code.GetConstantPoolTotalBytes() || hdr.const_pool_used < code.GetConstantPoolUsedBytes() ||
+        hdr.const_pool_used % 16 != 0) {
+        return 0;
+    }
+
+    u64 new_bases[static_cast<size_t>(RelocKind::Count)]{};
+    new_bases[static_cast<size_t>(RelocKind::CodeBegin)] = reinterpret_cast<u64>(begin);
+    new_bases[static_cast<size_t>(RelocKind::ReturnFromRun)] = reinterpret_cast<u64>(code.GetReturnFromRunCodeAddress());
+    new_bases[static_cast<size_t>(RelocKind::ForceReturn)] = reinterpret_cast<u64>(code.GetForceReturnFromRunCodeAddress());
+    new_bases[static_cast<size_t>(RelocKind::TermFastDispatch)] = reinterpret_cast<u64>(terminal_handler_fast_dispatch_hint);
+    new_bases[static_cast<size_t>(RelocKind::TermPopRSB)] = reinterpret_cast<u64>(terminal_handler_pop_rsb_hint);
+    new_bases[static_cast<size_t>(RelocKind::FastDispatchTable)] = reinterpret_cast<u64>(fast_dispatch_table.near);
+    new_bases[static_cast<size_t>(RelocKind::ObjcHitCounter)] = reinterpret_cast<u64>(conf.inline_objc_hit_counter);
+    new_bases[static_cast<size_t>(RelocKind::ObjcMissCounter)] = reinterpret_cast<u64>(conf.inline_objc_miss_counter);
+    new_bases[static_cast<size_t>(RelocKind::CallbackThis)] = reinterpret_cast<u64>(conf.callbacks);
+    for (size_t k = 0; k < static_cast<size_t>(RelocKind::Count); k++) {
+        if ((hdr.old_bases[k] != 0) != (new_bases[k] != 0)) {
+            return 0;
+        }
+    }
+
+    // Check every record before anything is changed.
+    const auto fits = [&hdr](u64 off, u64 len) { return off <= hdr.code_size && len <= hdr.code_size - off; };
+    u32 max_guest = 0;
+    for (const auto& b : blocks) {
+        if (!fits(b.off, b.size) || b.size == 0 || b.guest_bytes == 0) {
+            return 0;
+        }
+        max_guest = std::max(max_guest, b.guest_bytes);
+    }
+    for (const auto& r : relocs) {
+        if (!fits(r.off, 8) || r.kind >= static_cast<u8>(RelocKind::Count)) {
+            return 0;
+        }
+    }
+    // Each site's fallback as an index into fm_callbacks (FastmemTable::kLoadedResume for a restart stub)
+    std::vector<u16> fm_cb(fms.size(), FastmemTable::kLoadedResume);
+    std::vector<u64> fm_callbacks;
+    // Few distinct fallbacks: each is looked up once. (The ids differ in their high bits: spread them.)
+    struct SpreadHash {
+        size_t operator()(u64 v) const { return static_cast<size_t>((v * 0x9E3779B97F4A7C15ull) >> 32); }
+    };
+    tsl::robin_map<u64, u16, SpreadHash> fallback_of;
+    for (size_t i = 0; i < fms.size(); i++) {
+        const auto& e = fms[i];
+        if (!fits(e.fault_off, 1) || !fits(e.resume_off, 0) || e.kind > kRestartStub) {
+            return 0;
+        }
+        if (e.kind != kRestartStub) {
+            const u64 id = u64{e.kind} | u64{e.ordered != 0} << 8 | u64{e.bitsize} << 16 | u64{static_cast<u8>(e.vaddr_idx)} << 32 | u64{static_cast<u8>(e.value_idx)} << 40;
+            if (const auto f = fallback_of.find(id); f != fallback_of.end()) {
+                fm_cb[i] = f->second;
+                continue;
+            }
+            const auto& map = e.kind == kFallbackRead ? read_fallbacks : e.kind == kFallbackWrite ? write_fallbacks : exclusive_write_fallbacks;
+            const auto it = map.find(std::make_tuple(e.ordered != 0, static_cast<size_t>(e.bitsize), static_cast<int>(e.vaddr_idx), static_cast<int>(e.value_idx)));
+            if (it == map.end() || fm_callbacks.size() >= FastmemTable::kLoadedResume) {
+                return 0;
+            }
+            fm_cb[i] = static_cast<u16>(fm_callbacks.size());
+            fm_callbacks.push_back(reinterpret_cast<u64>(it->second));
+            fallback_of.emplace(id, fm_cb[i]);
+        }
+    }
+    for (const auto& l : links) {
+        if (!fits(l.site_off, 4) || (l.site_off & 7) > 4 || !fits(static_cast<u64>(s64{l.site_off} + l.stub), 1)) {
+            return 0;
+        }
+    }
+    for (const auto& m : markers) {
+        if (!fits(m.site_off, 1)) {
+            return 0;
+        }
+    }
+    for (const auto& r : restarts) {
+        if (!fits(r.site_off, 1)) {
+            return 0;
+        }
+    }
+
+    code.EnableWriting();
+    const u8* from = file_code;
+    for (const auto& e : extents) {
+        std::memcpy(begin + e.off, from, e.size);
+        from += e.size;
+    }
+    for (const auto& r : relocs) {
+        const u64 old_base = hdr.old_bases[r.kind], new_base = new_bases[r.kind];
+        u64 v;
+        std::memcpy(&v, begin + r.off, 8);
+        v = v - old_base + new_base;
+        std::memcpy(begin + r.off, &v, 8);
+    }
+    code.RestoreConstantPool(file_pool, static_cast<size_t>(hdr.const_pool_used));
+    code.SetCodePtr(begin + hdr.code_size);
+    code.DisableWriting();
+
+    const u64 begin_u = reinterpret_cast<u64>(begin);
+    reloc_entries.reserve(reloc_entries.size() + relocs.size());
+    // The side tables stay sorted arrays, searched when a site faults: hundreds of thousands of hash map inserts made
+    // up a large part of loading a big file. A site whose resume address is not shortly after it goes to the table's
+    // general part.
+    std::vector<FastmemTable::StaticEntry> fm_loaded;
+    fm_loaded.reserve(fms.size());
+    for (size_t i = 0; i < fms.size(); i++) {
+        const auto& e = fms[i];
+        if (e.resume_off >= e.fault_off && e.resume_off - e.fault_off <= 0xFFFFu) {
+            fm_loaded.push_back(FastmemTable::StaticEntry{e.fault_off, static_cast<u16>(e.resume_off - e.fault_off), fm_cb[i]});
+        } else {
+            const u64 resume = begin_u + e.resume_off;
+            fastmem_patch_info.emplace(begin_u + e.fault_off, FastmemPatchInfo{resume, fm_cb[i] == FastmemTable::kLoadedResume ? resume : fm_callbacks[fm_cb[i]]});
+        }
+    }
+    const auto by_off = [](const FastmemTable::StaticEntry& a, const FastmemTable::StaticEntry& b) { return a.off < b.off; };
+    if (!std::is_sorted(fm_loaded.begin(), fm_loaded.end(), by_off)) {
+        std::sort(fm_loaded.begin(), fm_loaded.end(), by_off);
+    }
+    fastmem_patch_info.SetLoaded(begin_u, std::move(fm_loaded), std::move(fm_callbacks));
+    loaded_sites_base = begin_u;
+    loaded_markers.reserve(markers.size());
+    for (const auto& m : markers) {
+        loaded_markers.push_back(LoadedMarker{m.site_off, m.inst, m.block_desc});
+    }
+    const auto marker_order = [](const LoadedMarker& a, const LoadedMarker& b) { return a.site_off < b.site_off; };
+    if (!std::is_sorted(loaded_markers.begin(), loaded_markers.end(), marker_order)) {
+        std::sort(loaded_markers.begin(), loaded_markers.end(), marker_order);
+    }
+    loaded_restarts.reserve(restarts.size());
+    for (const auto& r : restarts) {
+        loaded_restarts.push_back(LoadedRestart{r.site_off, 0, r.block_desc, r.instruction_desc});
+    }
+    const auto restart_order = [](const LoadedRestart& a, const LoadedRestart& b) { return a.site_off < b.site_off; };
+    if (!std::is_sorted(loaded_restarts.begin(), loaded_restarts.end(), restart_order)) {
+        std::sort(loaded_restarts.begin(), loaded_restarts.end(), restart_order);
+    }
+    for (const auto& r : relocs) {
+        reloc_entries.push_back(RelocEntry{r.off, static_cast<RelocKind>(r.kind)});
+    }
+
+    cached_blocks.reserve(blocks.size());
+    for (const auto& b : blocks) {
+        cached_blocks.push_back(CachedBlock{b.desc, begin_u + b.off, b.size, b.guest_bytes, CachedBlock::Pending});
+    }
+    const auto by_pc = [](const CachedBlock& a, const CachedBlock& b) { return CachedPC(a) < CachedPC(b); };
+    if (!std::is_sorted(cached_blocks.begin(), cached_blocks.end(), by_pc)) {
+        std::sort(cached_blocks.begin(), cached_blocks.end(), by_pc);
+    }
+    cached_links.reserve(links.size());
+    for (const auto& l : links) {
+        cached_links.push_back(CachedLink{l.target, begin_u + l.site_off, l.stub});
+    }
+    const auto by_site = [](const CachedLink& a, const CachedLink& b) { return a.site < b.site; };
+    if (!std::is_sorted(cached_links.begin(), cached_links.end(), by_site)) {
+        std::sort(cached_links.begin(), cached_links.end(), by_site);
+    }
+    cached_max_guest_bytes = max_guest;
+    image_cache_growth = 0;
+    image_cache_end = begin_u + hdr.code_size;
+    PublishCachedIndex();
+    return cached_blocks.size();
+}
+
+size_t A64EmitX64::ActivateCachedRange(u64 lo, u64 hi) {
+    std::unique_lock lock{shared_mutex};
+    if (lo >= hi) {
+        return 0;
+    }
+    // The blocks are only armed here: each one is registered when it is first looked up (ActivateCachedBlock), so a
+    // process pays only for the blocks it runs.
+    size_t armed = 0;
+    for (auto& r : loaded_regions) {
+        if (hi <= r.guest_lo || lo >= r.guest_hi) {
+            continue;
+        }
+        const RegionBlock* b = std::lower_bound(r.blocks, r.blocks + r.n_blocks, lo, [](const RegionBlock& x, u64 pc) { return RegionPC(x) < pc; });
+        for (; b != r.blocks + r.n_blocks && RegionPC(*b) < hi; ++b) {
+            u8& state = r.state[static_cast<size_t>(b - r.blocks)];
+            if (state == CachedBlock::Pending && RegionPC(*b) + b->guest_bytes <= hi) {
+                __atomic_store_n(&state, CachedBlock::Armed, __ATOMIC_RELAXED);
+                armed++;
+            }
+        }
+    }
+    auto it = std::lower_bound(cached_blocks.begin(), cached_blocks.end(), lo, [](const CachedBlock& b, u64 pc) { return CachedPC(b) < pc; });
+    for (; it != cached_blocks.end() && CachedPC(*it) < hi; ++it) {
+        if (it->state == CachedBlock::Pending && CachedPC(*it) + it->guest_bytes <= hi) {
+            __atomic_store_n(&it->state, CachedBlock::Armed, __ATOMIC_RELAXED);
+            armed++;
+        }
+    }
+    cached_armed += armed;
+    return armed;
+}
+
+CodePtr A64EmitX64::ActivateCachedBlock(IR::LocationDescriptor location) {
+    if (cached_armed == 0) {
+        return nullptr;
+    }
+    const u64 pc = A64::LocationDescriptor{location}.PC();
+    // An image region's block first: an image cache file written by a process that had no regions holds the same code.
+    if (const CodePtr ep = ActivateRegionBlock(location, pc)) {
+        return ep;
+    }
+    auto it = std::lower_bound(cached_blocks.begin(), cached_blocks.end(), pc, [](const CachedBlock& b, u64 v) { return CachedPC(b) < v; });
+    for (; it != cached_blocks.end() && CachedPC(*it) == pc && it->desc != location.Value(); ++it) {
+    }
+    if (it == cached_blocks.end() || it->desc != location.Value() || it->state != CachedBlock::Armed ||
+        block_descriptors.count(location)) {
+        return nullptr;
+    }
+    __atomic_store_n(&it->state, CachedBlock::Active, __ATOMIC_RELAXED);
+    cached_armed--;
+
+    const CodePtr ep = reinterpret_cast<CodePtr>(it->ep);
+    const CodePtr save_code_ptr = code.getCurr();
+    code.EnableWriting();
+    // The block's own exits: linked where the target is registered already, recorded for later otherwise.
+    auto l = std::lower_bound(cached_links.begin(), cached_links.end(), it->ep, [](const CachedLink& x, u64 site) { return x.site < site; });
+    for (; l != cached_links.end() && l->site < it->ep + it->size; ++l) {
+        const IR::LocationDescriptor target{l->target};
+        CodePtr site = reinterpret_cast<CodePtr>(l->site);
+        patch_information.Add(target, PatchInformation::REL32, site, l->stub);
+        if (const auto t = block_descriptors.find(target); t != block_descriptors.end()) {
+            WriteRel32(site, t->second.entrypoint, l->stub);
+        }
+    }
+    // Then the block itself, which links every exit to it.
+    Patch(location, ep);
+    code.DisableWriting();
+    code.SetCodePtr(save_code_ptr);
+    block_descriptors.insert({location, BlockDescriptor{ep, it->size, 1, it->guest_bytes}});
+    lf_map.Set(location.Value(), ep);
+    return ep;
+}
+
+// A block of a loaded image region, the first time it is looked up: like ActivateCachedBlock.
+CodePtr A64EmitX64::ActivateRegionBlock(IR::LocationDescriptor location, u64 pc) {
+    LoadedRegion* const r = RegionForGuest(pc);
+    if (!r || block_descriptors.count(location)) {
+        return nullptr;
+    }
+    const RegionBlock* b = std::lower_bound(r->blocks, r->blocks + r->n_blocks, pc, [](const RegionBlock& x, u64 v) { return RegionPC(x) < v; });
+    for (; b != r->blocks + r->n_blocks && RegionPC(*b) == pc && b->desc != location.Value(); ++b) {
+    }
+    if (b == r->blocks + r->n_blocks || b->desc != location.Value()) {
+        return nullptr;
+    }
+    u8& state = r->state[static_cast<size_t>(b - r->blocks)];
+    if (state != CachedBlock::Armed || b->size == 0 || b->guest_bytes == 0 || b->off > r->size || b->size > r->size - b->off) {
+        return nullptr;
+    }
+    __atomic_store_n(&state, CachedBlock::Active, __ATOMIC_RELAXED);
+    cached_armed--;
+
+    const u64 ep_u = r->base + b->off;
+    const CodePtr ep = reinterpret_cast<CodePtr>(ep_u);
+    const CodePtr save_code_ptr = code.getCurr();
+    code.EnableWriting();
+    const RegionLink* l = std::lower_bound(r->links, r->links + r->n_links, b->off, [](const RegionLink& x, u32 off) { return x.site_off < off; });
+    for (; l != r->links + r->n_links && l->site_off < u64(b->off) + b->size; ++l) {
+        if (l->site_off + u64{4} > u64(b->off) + b->size || (l->site_off & 7) > 4 || static_cast<u64>(s64{l->site_off} + l->stub) >= r->size) {
+            continue;
+        }
+        const IR::LocationDescriptor target{l->target};
+        CodePtr site = reinterpret_cast<CodePtr>(r->base + l->site_off);
+        patch_information.Add(target, PatchInformation::REL32, site, l->stub);
+        if (const auto t = block_descriptors.find(target); t != block_descriptors.end()) {
+            WriteRel32(site, t->second.entrypoint, l->stub);
+        }
+    }
+    Patch(location, ep);
+    code.DisableWriting();
+    code.SetCodePtr(save_code_ptr);
+    block_descriptors.insert({location, BlockDescriptor{ep, b->size, 1, b->guest_bytes}});
+    lf_map.Set(location.Value(), ep);
+    return ep;
+}
+
+// Whether a loaded image region has the block, for code that is mapped.
+bool A64EmitX64::InImageRegion(u64 desc) {
+    const u64 pc = A64::LocationDescriptor{IR::LocationDescriptor{desc}}.PC();
+    const LoadedRegion* const r = RegionForGuest(pc);
+    if (!r) {
+        return false;
+    }
+    const RegionBlock* b = std::lower_bound(r->blocks, r->blocks + r->n_blocks, pc, [](const RegionBlock& x, u64 v) { return RegionPC(x) < v; });
+    for (; b != r->blocks + r->n_blocks && RegionPC(*b) == pc; ++b) {
+        if (b->desc == desc) {
+            const u8 state = r->state[static_cast<size_t>(b - r->blocks)];
+            return state == CachedBlock::Armed || state == CachedBlock::Active;
+        }
+    }
+    return false;
+}
+
+void A64EmitX64::CurrentRelocBases(u64* b) const {
+    b[static_cast<size_t>(RelocKind::CodeBegin)] = reinterpret_cast<u64>(code.GetCodeBegin());
+    b[static_cast<size_t>(RelocKind::ReturnFromRun)] = reinterpret_cast<u64>(code.GetReturnFromRunCodeAddress());
+    b[static_cast<size_t>(RelocKind::ForceReturn)] = reinterpret_cast<u64>(code.GetForceReturnFromRunCodeAddress());
+    b[static_cast<size_t>(RelocKind::TermFastDispatch)] = reinterpret_cast<u64>(terminal_handler_fast_dispatch_hint);
+    b[static_cast<size_t>(RelocKind::TermPopRSB)] = reinterpret_cast<u64>(terminal_handler_pop_rsb_hint);
+    b[static_cast<size_t>(RelocKind::FastDispatchTable)] = reinterpret_cast<u64>(fast_dispatch_table.near);
+    b[static_cast<size_t>(RelocKind::ObjcHitCounter)] = reinterpret_cast<u64>(conf.inline_objc_hit_counter);
+    b[static_cast<size_t>(RelocKind::ObjcMissCounter)] = reinterpret_cast<u64>(conf.inline_objc_miss_counter);
+    b[static_cast<size_t>(RelocKind::CallbackThis)] = reinterpret_cast<u64>(conf.callbacks);
+}
+
+// Image regions.
+//
+// A region is code emitted at a fixed offset of the image area, which lies at the same distance below the prelude in
+// every process, with the constants it uses in a slice of the constant pool of its own. Its rel32 references into the
+// prelude and the pool are therefore the same wherever a process with the same prelude layout loads it, it holds no
+// absolute host address (GenImageSlots), and several regions (one per guest library) can be loaded into one cache, at
+// any time, side by side. A region file holds a header, the region's tables (sorted, used where they are mapped), its
+// pool slice and, from a page boundary, its code, which is mapped into the image area: a process reads only the pages
+// it runs, and they stay shared with other processes until one is written (a link).
+
+namespace {
+
+constexpr char kRegionMagic[8] = {'A', '6', '4', 'R', 'E', 'G', '0', '3'};
+constexpr u64 kPage = 4096;
+
+struct RegionHeader {
+    char magic[8];
+    u8 key[16];
+    u64 build_id;
+    u64 host_features;
+    u64 prelude_size;
+    u64 layout_hash;
+    u64 image_distance;  // code begin - image area base
+    u64 region_off;      // from the image area base
+    u64 code_size;
+    u64 code_file_off;   // page aligned, after the tables and the pool slice
+    u64 pool_off;        // byte offset of the slice in the constant pool
+    u64 pool_used;
+    u64 guest_lo, guest_hi;
+    u64 max_guest_bytes;
+    // Table counts, in file order: blocks, links, fastmem callback classes, fastmem sites, markers, restarts.
+    u64 n_blocks, n_links, n_fm_classes, n_fastmem, n_markers, n_restarts;
+    u64 header_hash;
+};
+
+// A fastmem fallback a region's sites call (resolved to this process's prelude routine on load).
+struct FmClass {
+    u8 kind, ordered;
+    u16 bitsize;
+    u8 vaddr_idx, value_idx, pad[2];
+};
+static_assert(sizeof(FmClass) == 8);
+
+static_assert(sizeof(A64EmitX64::RegionBlock) == 24 && sizeof(A64EmitX64::RegionLink) == 16);
+static_assert(sizeof(FastmemTable::StaticEntry) == 8);
+
+}  // namespace
+
+const A64EmitX64::LoadedRegion* A64EmitX64::RegionAt(u64 rip) const {
+    if (loaded_regions.empty()) {
+        return nullptr;
+    }
+    auto it = std::upper_bound(loaded_regions.begin(), loaded_regions.end(), rip, [](u64 r, const LoadedRegion& x) { return r < x.base; });
+    if (it == loaded_regions.begin()) {
+        return nullptr;
+    }
+    --it;
+    return rip - it->base < it->size ? &*it : nullptr;
+}
+
+A64EmitX64::LoadedRegion* A64EmitX64::RegionForGuest(u64 pc) {
+    auto it = std::upper_bound(regions_by_guest.begin(), regions_by_guest.end(), pc, [](u64 v, const std::pair<u64, size_t>& x) { return v < x.first; });
+    if (it == regions_by_guest.begin()) {
+        return nullptr;
+    }
+    LoadedRegion& r = loaded_regions[std::prev(it)->second];
+    return pc < r.guest_hi ? &r : nullptr;
+}
+
+void A64EmitX64::UnloadImageRegions() {
+    for (auto& r : loaded_regions) {
+        // Anonymous reserved memory again in place of the file's pages
+        mmap(reinterpret_cast<void*>(r.base), r.mapped, PROT_READ | PROT_WRITE | PROT_EXEC,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+        munmap(r.tables, r.tables_size);
+    }
+    loaded_regions.clear();
+    regions_by_guest.clear();
+}
+
+bool A64EmitX64::BeginImageRegion(u64 region_off, u64 region_size, u64 pool_off, u64 pool_size) {
+    std::unique_lock lock{shared_mutex};
+    u8* const area = code.ImageAreaBase();
+    auto& pool = code.GetConstantPool();
+    const u64 pool_total = code.GetConstantPoolTotalBytes();
+    if (!area || !image_slots || image_region_begin || region_off % kPage != 0 || region_size < (u64{4} << 20) ||
+        region_off > code.ImageAreaSize() || region_size > code.ImageAreaSize() - region_off || pool_off % 16 != 0 ||
+        pool_size % 16 != 0 || pool_size == 0 || pool_off < pool.SliceBase() || pool_off > pool_total || pool_size > pool_total - pool_off) {
+        return false;
+    }
+    ClearCache();
+    image_region_begin = area + region_off;
+    image_region_pool_off = pool_off;
+    code.SetImageLimit(image_region_begin + region_size);
+    code.SetCodePtr(image_region_begin);
+    code.ResetCold();
+    pool.BeginSlice(pool_off, pool_size);
+    return true;
+}
+
+u64 A64EmitX64::ImageRegionUsed() const {
+    return image_region_begin ? static_cast<u64>(code.getCurr<const u8*>() - image_region_begin) : 0;
+}
+
+void A64EmitX64::EndImageRegion() {
+    std::unique_lock lock{shared_mutex};
+    if (!image_region_begin) {
+        return;
+    }
+    code.GetConstantPool().EndSlice();
+    ClearCache();
+    code.SetImageLimit(code.ImageAreaBase() + code.ImageAreaSize());
+    code.ClearCache();
+    image_region_begin = nullptr;
+}
+
+size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id) {
+    if (!code.HostCallStack() || !image_slots) {
+        return 0;
+    }
+    RegionHeader hdr{};
+    std::vector<u8> tables;
+    std::vector<u8> slab;
+    {
+        std::unique_lock lock{shared_mutex};
+        const u8* const lo = image_region_begin;
+        const u8* const hi = code.getCurr<const u8*>();
+        if (!lo || hi <= lo || !code.InImageArea(hi - 1)) {
+            return 0;
+        }
+        const u64 lo_u = reinterpret_cast<u64>(lo);
+        const u64 size = static_cast<u64>(hi - lo);
+
+        struct Candidate {
+            u64 desc;
+            u32 off, size, guest_bytes;
+            bool keep;
+        };
+        std::vector<Candidate> cands;
+        for (const auto& [loc, bd] : block_descriptors) {
+            const u64 ep = reinterpret_cast<u64>(bd.entrypoint);
+            if (!bd.persistable || ep < lo_u || ep + bd.size > lo_u + size) {
+                continue;
+            }
+            cands.push_back({loc.Value(), static_cast<u32>(ep - lo_u), bd.size, std::max<u32>(bd.guest_bytes, 4), true});
+        }
+        if (cands.empty()) {
+            return 0;
+        }
+        std::sort(cands.begin(), cands.end(), [](const Candidate& a, const Candidate& b) { return a.off < b.off; });
+        const auto find = [&cands](u64 off, u64 len) -> ptrdiff_t {
+            const auto it = std::upper_bound(cands.begin(), cands.end(), off, [](u64 o, const Candidate& c) { return o < c.off; });
+            if (it == cands.begin()) {
+                return -1;
+            }
+            const auto& c = *std::prev(it);
+            return off + len <= u64(c.off) + c.size ? std::prev(it) - cands.begin() : -1;
+        };
+        const auto in_region = [&](u64 a, u64 len) { return a >= lo_u && a + len <= lo_u + size; };
+
+        // A block that still holds an absolute host address cannot be mapped into another process as it is.
+        for (const auto& [at, kind] : image_relocs) {
+            if (in_region(at, 8)) {
+                if (const ptrdiff_t c = find(at - lo_u, 8); c >= 0) {
+                    cands[static_cast<size_t>(c)].keep = false;
+                }
+            }
+        }
+
+        tsl::robin_map<u64, std::pair<u8, std::tuple<bool, size_t, int, int>>> by_callback;
+        for (u8 kind = 0; kind < 3; kind++) {
+            const auto& map = kind == 0 ? read_fallbacks : kind == 1 ? write_fallbacks : exclusive_write_fallbacks;
+            for (const auto& [k, fn] : map) {
+                by_callback.emplace(reinterpret_cast<u64>(fn), std::make_pair(kind, k));
+            }
+        }
+        std::vector<FmClass> classes;
+        tsl::robin_map<u64, u16> class_of;  // callback -> index into classes
+        std::vector<std::pair<u32, FastmemTable::StaticEntry>> fm_sites;
+        fastmem_patch_info.ForEach([&](u64 rip, const FastmemPatchInfo& info) {
+            if (!in_region(rip, 1)) {
+                return;
+            }
+            const ptrdiff_t c = find(rip - lo_u, 1);
+            if (c < 0) {
+                return;
+            }
+            auto& cand = cands[static_cast<size_t>(c)];
+            if (info.resume_rip < rip || info.resume_rip - rip > 0xFFFFu || info.resume_rip > lo_u + cand.off + cand.size) {
+                cand.keep = false;
+                return;
+            }
+            FastmemTable::StaticEntry e{static_cast<u32>(rip - lo_u), static_cast<u16>(info.resume_rip - rip), FastmemTable::kLoadedResume};
+            if (const auto known = class_of.find(info.callback); known != class_of.end()) {
+                e.cb = known->second;
+            } else if (const auto it = by_callback.find(info.callback); it != by_callback.end() && classes.size() < FastmemTable::kLoadedResume) {
+                FmClass k{};
+                k.kind = it->second.first;
+                k.ordered = std::get<0>(it->second.second);
+                k.bitsize = static_cast<u16>(std::get<1>(it->second.second));
+                k.vaddr_idx = static_cast<u8>(std::get<2>(it->second.second));
+                k.value_idx = static_cast<u8>(std::get<3>(it->second.second));
+                e.cb = static_cast<u16>(classes.size());
+                class_of.emplace(info.callback, e.cb);
+                classes.push_back(k);
+            } else if (!(info.callback == info.resume_rip && FindAtomicRestart(rip))) {
+                cand.keep = false;
+                return;
+            }
+            fm_sites.push_back({static_cast<u32>(c), e});
+        });
+        std::vector<std::pair<u32, LoadedMarker>> marker_sites;
+        for (const auto& [rip, marker] : fastmem_recompile_markers) {
+            if (in_region(rip, 1)) {
+                if (const ptrdiff_t c = find(rip - lo_u, 1); c >= 0) {
+                    marker_sites.push_back({static_cast<u32>(c), LoadedMarker{static_cast<u32>(rip - lo_u), std::get<1>(marker), std::get<0>(marker).Value()}});
+                }
+            }
+        }
+        std::vector<std::pair<u32, LoadedRestart>> restart_sites;
+        for (const auto& [rip, r] : atomic_restart_sites) {
+            if (in_region(rip, 1)) {
+                if (const ptrdiff_t c = find(rip - lo_u, 1); c >= 0) {
+                    restart_sites.push_back({static_cast<u32>(c), LoadedRestart{static_cast<u32>(rip - lo_u), 0, r.first.Value(), r.second.Value()}});
+                }
+            }
+        }
+        std::vector<std::pair<u32, RegionLink>> links;
+        patch_information.ForEach([&](u64 target, PatchInformation::Kind kind, CodePtr site, s32 stub) {
+            const u64 sa = reinterpret_cast<u64>(site);
+            if (kind != PatchInformation::REL32 || !in_region(sa, 4)) {
+                return;
+            }
+            if (const ptrdiff_t c = find(sa - lo_u, 4); c >= 0) {
+                links.push_back({static_cast<u32>(c), RegionLink{target, static_cast<u32>(sa - lo_u), stub}});
+            }
+        });
+
+        const auto kept = [&cands](u32 c) { return cands[c].keep; };
+        slab.assign(static_cast<size_t>(size), 0xCC);
+        std::vector<RegionBlock> blocks;
+        u64 guest_lo = ~u64{0}, guest_hi = 0, max_guest = 0;
+        for (const auto& c : cands) {
+            if (c.keep) {
+                std::memcpy(slab.data() + c.off, lo + c.off, c.size);
+                blocks.push_back(RegionBlock{c.desc, c.off, c.size, c.guest_bytes, 0});
+                const u64 pc = A64::LocationDescriptor{IR::LocationDescriptor{c.desc}}.PC();
+                guest_lo = std::min(guest_lo, pc);
+                guest_hi = std::max(guest_hi, pc + c.guest_bytes);
+                max_guest = std::max<u64>(max_guest, c.guest_bytes);
+            }
+        }
+        if (blocks.empty()) {
+            return 0;
+        }
+        // and what the blocks have in the pages for rarely run code
+        for (const auto& [c, l] : links) {
+            if (kept(c)) {
+                const auto [from, to] = ColdCode(lo + l.site_off + l.stub);
+                std::memcpy(slab.data() + (from - lo), from, static_cast<size_t>(to - from));
+            }
+        }
+        // Links are written unlinked: each one is linked in the process that registers its block.
+        std::vector<RegionLink> out_links;
+        for (const auto& [c, l] : links) {
+            if (kept(c)) {
+                UnlinkIn(slab.data(), l);
+                out_links.push_back(l);
+            }
+        }
+        const auto by_pc = [](const RegionBlock& a, const RegionBlock& b) {
+            const u64 pa = A64::LocationDescriptor{IR::LocationDescriptor{a.desc}}.PC();
+            const u64 pb = A64::LocationDescriptor{IR::LocationDescriptor{b.desc}}.PC();
+            return pa != pb ? pa < pb : a.desc < b.desc;
+        };
+        std::sort(blocks.begin(), blocks.end(), by_pc);
+        std::sort(out_links.begin(), out_links.end(), [](const RegionLink& a, const RegionLink& b) { return a.site_off < b.site_off; });
+        std::vector<FastmemTable::StaticEntry> fms;
+        for (const auto& [c, e] : fm_sites) {
+            if (kept(c)) {
+                fms.push_back(e);
+            }
+        }
+        std::sort(fms.begin(), fms.end(), [](const FastmemTable::StaticEntry& a, const FastmemTable::StaticEntry& b) { return a.off < b.off; });
+        std::vector<LoadedMarker> markers;
+        for (const auto& [c, m] : marker_sites) {
+            if (kept(c)) {
+                markers.push_back(m);
+            }
+        }
+        std::sort(markers.begin(), markers.end(), [](const LoadedMarker& a, const LoadedMarker& b) { return a.site_off < b.site_off; });
+        std::vector<LoadedRestart> restarts;
+        for (const auto& [c, r] : restart_sites) {
+            if (kept(c)) {
+                restarts.push_back(r);
+            }
+        }
+        std::sort(restarts.begin(), restarts.end(), [](const LoadedRestart& a, const LoadedRestart& b) { return a.site_off < b.site_off; });
+
+        const size_t pool_used = code.GetConstantPool().SliceUsed();
+        const auto put = [&tables](const void* p, size_t n) {
+            tables.insert(tables.end(), static_cast<const u8*>(p), static_cast<const u8*>(p) + n);
+        };
+        put(blocks.data(), blocks.size() * sizeof(RegionBlock));
+        put(out_links.data(), out_links.size() * sizeof(RegionLink));
+        put(classes.data(), classes.size() * sizeof(FmClass));
+        put(fms.data(), fms.size() * sizeof(FastmemTable::StaticEntry));
+        put(markers.data(), markers.size() * sizeof(LoadedMarker));
+        put(restarts.data(), restarts.size() * sizeof(LoadedRestart));
+        put(code.GetConstantPoolData() + image_region_pool_off, pool_used);
+
+        std::memcpy(hdr.magic, kRegionMagic, 8);
+        std::memcpy(hdr.key, key, 16);
+        hdr.build_id = build_id;
+        hdr.host_features = static_cast<u64>(GetHostFeatures());
+        hdr.prelude_size = reinterpret_cast<u64>(code.GetCodeBegin()) - reinterpret_cast<u64>(code.getCode());
+        hdr.layout_hash = PreludeLayoutHash();
+        hdr.image_distance = reinterpret_cast<u64>(code.GetCodeBegin()) - reinterpret_cast<u64>(code.ImageAreaBase());
+        hdr.region_off = lo_u - reinterpret_cast<u64>(code.ImageAreaBase());
+        hdr.code_size = size;
+        hdr.code_file_off = (sizeof hdr + tables.size() + kPage - 1) & ~(kPage - 1);
+        hdr.pool_off = image_region_pool_off;
+        hdr.pool_used = pool_used;
+        hdr.guest_lo = guest_lo;
+        hdr.guest_hi = guest_hi;
+        hdr.max_guest_bytes = max_guest;
+        hdr.n_blocks = blocks.size();
+        hdr.n_links = out_links.size();
+        hdr.n_fm_classes = classes.size();
+        hdr.n_fastmem = fms.size();
+        hdr.n_markers = markers.size();
+        hdr.n_restarts = restarts.size();
+    }
+    hdr.header_hash = Hash(reinterpret_cast<const u8*>(&hdr), offsetof(RegionHeader, header_hash));
+    tables.resize(static_cast<size_t>(hdr.code_file_off - sizeof hdr), 0);
+    if (std::fwrite(&hdr, sizeof hdr, 1, f) != 1 || std::fwrite(tables.data(), 1, tables.size(), f) != tables.size() ||
+        std::fwrite(slab.data(), 1, slab.size(), f) != slab.size()) {
+        return 0;
+    }
+    return static_cast<size_t>(hdr.code_file_off + slab.size());
+}
+
+size_t A64EmitX64::LoadImageRegion(int fd, u64 offset, const u8 key[16], u64 build_id) {
+    struct stat st;
+    if (!code.HostCallStack() || !image_slots || offset % kPage != 0 || fstat(fd, &st) != 0 ||
+        static_cast<u64>(st.st_size) < offset || static_cast<u64>(st.st_size) - offset < sizeof(RegionHeader)) {
+        return 0;
+    }
+    const u64 file_size = static_cast<u64>(st.st_size) - offset;
+    RegionHeader hdr;
+    if (pread(fd, &hdr, sizeof hdr, static_cast<off_t>(offset)) != static_cast<ssize_t>(sizeof hdr)) {
+        return 0;
+    }
+    if (std::memcmp(hdr.magic, kRegionMagic, 8) != 0 || std::memcmp(hdr.key, key, 16) != 0 || hdr.build_id != build_id ||
+        hdr.host_features != static_cast<u64>(GetHostFeatures()) ||
+        hdr.header_hash != Hash(reinterpret_cast<const u8*>(&hdr), offsetof(RegionHeader, header_hash))) {
+        return 0;
+    }
+    // The tables' sizes, each count bounded first so that the sum cannot wrap.
+    constexpr u64 kMaxCount = u64{1} << 32;
+    if (hdr.n_blocks == 0 || hdr.n_blocks > kMaxCount || hdr.n_links > kMaxCount || hdr.n_fm_classes > FastmemTable::kLoadedResume ||
+        hdr.n_fastmem > kMaxCount || hdr.n_markers > kMaxCount || hdr.n_restarts > kMaxCount || hdr.pool_used > kMaxCount) {
+        return 0;
+    }
+    const u64 tables_size = hdr.n_blocks * sizeof(RegionBlock) + hdr.n_links * sizeof(RegionLink) + hdr.n_fm_classes * sizeof(FmClass) +
+                            hdr.n_fastmem * sizeof(FastmemTable::StaticEntry) + hdr.n_markers * sizeof(LoadedMarker) +
+                            hdr.n_restarts * sizeof(LoadedRestart);
+    if (hdr.code_file_off % kPage != 0 || hdr.code_file_off < sizeof hdr + tables_size + hdr.pool_used ||
+        hdr.code_size == 0 || hdr.code_size > 0xFFFFFFFFu || hdr.code_file_off > file_size || hdr.code_size != file_size - hdr.code_file_off ||
+        hdr.guest_lo >= hdr.guest_hi || hdr.max_guest_bytes == 0 || hdr.max_guest_bytes > 0xFFFFFFFFu) {
+        return 0;
+    }
+
+    std::unique_lock lock{shared_mutex};
+    u8* const area = code.ImageAreaBase();
+    const u64 begin_u = reinterpret_cast<u64>(code.GetCodeBegin());
+    auto& pool = code.GetConstantPool();
+    const u64 pool_total = code.GetConstantPoolTotalBytes();
+    const u64 mapped = (hdr.code_size + kPage - 1) & ~(kPage - 1);
+    if (!area || image_region_begin || hdr.prelude_size != begin_u - reinterpret_cast<u64>(code.getCode()) ||
+        hdr.layout_hash != PreludeLayoutHash() || hdr.image_distance != begin_u - reinterpret_cast<u64>(area) ||
+        hdr.region_off % kPage != 0 || hdr.region_off > code.ImageAreaSize() || mapped > code.ImageAreaSize() - hdr.region_off ||
+        hdr.pool_off % 16 != 0 || hdr.pool_off < pool.SliceBase() || hdr.pool_off > pool_total || hdr.pool_used > pool_total - hdr.pool_off) {
+        return 0;
+    }
+    const u64 base = reinterpret_cast<u64>(area) + hdr.region_off;
+    for (const auto& r : loaded_regions) {
+        if ((base < r.base + r.mapped && r.base < base + mapped) ||
+            (hdr.pool_used && hdr.pool_off < r.pool_off + r.pool_size && r.pool_off < hdr.pool_off + hdr.pool_used) ||
+            (hdr.guest_lo < r.guest_hi && r.guest_lo < hdr.guest_hi)) {
+            return 0;  // another region holds this place or this code (or this region again)
+        }
+    }
+    // The fastmem fallbacks the sites call, in this process.
+    std::vector<FmClass> classes(static_cast<size_t>(hdr.n_fm_classes));
+    const u64 classes_off = sizeof hdr + hdr.n_blocks * sizeof(RegionBlock) + hdr.n_links * sizeof(RegionLink);
+    if (!classes.empty() && pread(fd, classes.data(), classes.size() * sizeof(FmClass), static_cast<off_t>(offset + classes_off)) != static_cast<ssize_t>(classes.size() * sizeof(FmClass))) {
+        return 0;
+    }
+    std::vector<u64> callbacks;
+    callbacks.reserve(classes.size());
+    for (const auto& k : classes) {
+        if (k.kind > kFallbackExclusiveWrite) {
+            return 0;
+        }
+        const auto& map = k.kind == kFallbackRead ? read_fallbacks : k.kind == kFallbackWrite ? write_fallbacks : exclusive_write_fallbacks;
+        const auto it = map.find(std::make_tuple(k.ordered != 0, static_cast<size_t>(k.bitsize), static_cast<int>(k.vaddr_idx), static_cast<int>(k.value_idx)));
+        if (it == map.end()) {
+            return 0;
+        }
+        callbacks.push_back(reinterpret_cast<u64>(it->second));
+    }
+    std::vector<u8> pool_bytes(static_cast<size_t>(hdr.pool_used));
+    if (!pool_bytes.empty() && pread(fd, pool_bytes.data(), pool_bytes.size(), static_cast<off_t>(offset + sizeof hdr + tables_size)) != static_cast<ssize_t>(pool_bytes.size())) {
+        return 0;
+    }
+    const size_t map_size = static_cast<size_t>(hdr.code_file_off);
+    void* const tables = mmap(nullptr, map_size, PROT_READ, MAP_PRIVATE, fd, static_cast<off_t>(offset));
+    if (tables == MAP_FAILED) {
+        return 0;
+    }
+    // The code replaces the reserved memory at its place in the image area (writable: links are written into it).
+    void* const at = mmap(reinterpret_cast<void*>(base), static_cast<size_t>(mapped), PROT_READ | PROT_WRITE | PROT_EXEC,
+                          MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(offset + hdr.code_file_off));
+    if (at == MAP_FAILED) {
+        munmap(tables, map_size);
+        mmap(reinterpret_cast<void*>(base), static_cast<size_t>(mapped), PROT_READ | PROT_WRITE | PROT_EXEC,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+        return 0;
+    }
+    if (!pool_bytes.empty()) {
+        code.EnableWriting();
+        pool.RestoreSlice(static_cast<size_t>(hdr.pool_off), pool_bytes.data(), pool_bytes.size());
+        code.DisableWriting();
+    }
+
+    const u8* t = static_cast<const u8*>(tables) + sizeof hdr;
+    LoadedRegion region{};
+    region.base = base;
+    region.size = hdr.code_size;
+    region.mapped = mapped;
+    region.pool_off = hdr.pool_off;
+    region.pool_size = hdr.pool_used;
+    region.guest_lo = hdr.guest_lo;
+    region.guest_hi = hdr.guest_hi;
+    region.max_guest_bytes = static_cast<u32>(hdr.max_guest_bytes);
+    region.blocks = reinterpret_cast<const RegionBlock*>(t);
+    region.n_blocks = static_cast<size_t>(hdr.n_blocks);
+    t += hdr.n_blocks * sizeof(RegionBlock);
+    region.links = reinterpret_cast<const RegionLink*>(t);
+    region.n_links = static_cast<size_t>(hdr.n_links);
+    t += hdr.n_links * sizeof(RegionLink) + hdr.n_fm_classes * sizeof(FmClass);
+    const auto* fm = reinterpret_cast<const FastmemTable::StaticEntry*>(t);
+    t += hdr.n_fastmem * sizeof(FastmemTable::StaticEntry);
+    region.markers = reinterpret_cast<const LoadedMarker*>(t);
+    region.n_markers = static_cast<size_t>(hdr.n_markers);
+    t += hdr.n_markers * sizeof(LoadedMarker);
+    region.restarts = reinterpret_cast<const LoadedRestart*>(t);
+    region.n_restarts = static_cast<size_t>(hdr.n_restarts);
+    region.state.assign(region.n_blocks, CachedBlock::Pending);
+    region.tables = tables;
+    region.tables_size = map_size;
+    fastmem_patch_info.AddRegion(base, hdr.code_size, fm, static_cast<size_t>(hdr.n_fastmem), std::move(callbacks));
+
+    const auto pos = std::upper_bound(loaded_regions.begin(), loaded_regions.end(), base, [](u64 b, const LoadedRegion& x) { return b < x.base; });
+    loaded_regions.insert(pos, std::move(region));
+    regions_by_guest.clear();
+    for (size_t i = 0; i < loaded_regions.size(); i++) {
+        regions_by_guest.emplace_back(loaded_regions[i].guest_lo, i);
+    }
+    std::sort(regions_by_guest.begin(), regions_by_guest.end());
+    PublishCachedIndex();
+    return static_cast<size_t>(hdr.n_blocks);
+}
+
+}  // namespace Dynarmic::Backend::X64

@@ -146,19 +146,19 @@ public:
     void SetName(unsigned value) { name = value; }
     unsigned GetName() const { return name; }
 
+    // x86Sim: where the x64 register allocator last found this value (an index into its locations, 0xff: none). Only a
+    // hint: RegAlloc::ValueLocation checks that the location holds the value before it trusts it.
+    std::uint8_t GetLocationHint() const { return location_hint; }
+    void SetLocationHint(std::uint8_t hint) const { location_hint = hint; }
+
 private:
     void Use(const Value& value);
     void UndoUse(const Value& value);
 
-public:
-    /// Where the backend's register allocator last found this value. The allocator checks it before use.
-    static constexpr std::uint8_t no_location = 0xFF;
-    mutable std::uint8_t last_location = no_location;
-
-private:
     Opcode op;
     unsigned use_count = 0;
     unsigned name = 0;
+    mutable std::uint8_t location_hint = 0xff;  // in the padding before args
     std::array<Value, max_arg_count> args;
 
     // Linked list of pseudooperations associated with this instruction.
