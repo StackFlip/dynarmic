@@ -30,6 +30,7 @@
 #include "dynarmic/backend/x64/exclusive_monitor_friend.h"
 #include "dynarmic/backend/x64/jitstate_info.h"
 #include "dynarmic/common/atomic.h"
+#include "dynarmic/common/vma_name.h"
 #include "dynarmic/common/x64_disassemble.h"
 #include "dynarmic/frontend/A64/translate/a64_translate.h"
 #include "dynarmic/interface/A64/a64.h"
@@ -110,6 +111,72 @@ static Optimization::PolyfillOptions GenPolyfillOptions(const BlockOfCode& code)
     };
 }
 
+// How often each block that is not translated yet ran in the interpreter (UserConfig::interpret_threshold), for all
+// threads of a program together. A table per thread that holds every such block took up to 3 MB for each busy thread.
+// This one has a fixed size and keeps no whole addresses: a slot has the number of runs and a few more bits of the
+// block's hash. Blocks that meet in a slot add up their runs, so one of them is translated earlier than it had to be;
+// none ever waits longer. No lock: a run that two threads count at the same moment may be counted once.
+class BlockHeat final {
+public:
+    explicit BlockHeat(size_t threshold)
+            : threshold(static_cast<u16>(std::min<size_t>(threshold, 0xFF))) {
+        if (threshold == 0) {
+            return;
+        }
+        void* p = mmap(nullptr, kBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        ASSERT(p != MAP_FAILED);
+        NameVma(p, kBytes, "a64:heat");
+        slots = static_cast<std::atomic<u16>*>(p);
+    }
+    ~BlockHeat() {
+        if (slots) {
+            munmap(slots, kBytes);
+        }
+    }
+    BlockHeat(const BlockHeat&) = delete;
+    BlockHeat& operator=(const BlockHeat&) = delete;
+
+    // Whether the slot has runs of this block. Not exact: 1 of 256 other blocks looks the same.
+    bool Knows(u64 descriptor) const {
+        const Place at{descriptor};
+        const u16 slot = slots[at.index].load(std::memory_order_relaxed);
+        return (slot & 0xFF) != 0 && (slot >> 8) == at.tag;
+    }
+    // Counts a run and returns true, or returns false when the block is due for translation.
+    bool Run(u64 descriptor) {
+        const Place at{descriptor};
+        const u16 runs = slots[at.index].load(std::memory_order_relaxed) & 0xFF;
+        if (runs >= threshold) {
+            return false;
+        }
+        Set(at, runs + 1);
+        return true;
+    }
+    void Forget(u64 descriptor) { Set(Place{descriptor}, 0); }
+    void MakeDue(u64 descriptor) { Set(Place{descriptor}, threshold); }
+
+private:
+    static constexpr size_t kSlots = 64 * 1024;
+    static constexpr size_t kBytes = kSlots * sizeof(std::atomic<u16>);
+    static_assert(kBytes == 128 * 1024 && std::atomic<u16>::is_always_lock_free);
+
+    struct Place {
+        explicit Place(u64 descriptor) {
+            const size_t hash = PcHash{}(descriptor);
+            index = hash % kSlots;
+            tag = static_cast<u8>(hash / kSlots);
+        }
+        size_t index;
+        u8 tag;
+    };
+    void Set(const Place& at, unsigned runs) {
+        slots[at.index].store(static_cast<u16>(at.tag << 8 | runs), std::memory_order_relaxed);
+    }
+
+    const u16 threshold;
+    std::atomic<u16>* slots = nullptr;
+};
+
 // x86Sim: the translation side of a Jit (code, block map, emitter, fast dispatch table). A plain Jit owns one; with
 // UserConfig::shared_translations several Jits (threads) share one. The dispatcher's block lookup finds the running
 // Jit through a thread_local (t_running), so the emitted code does not depend on which Jit runs it.
@@ -176,6 +243,7 @@ struct Jit::SharedCode final {
     }
     // x86Sim: tiered translation (UserConfig::interpret_threshold): the stub GetBlock hands out for a cold block
     std::atomic<CodePtr> interp_stub{nullptr};
+    BlockHeat heat{conf.shared_translations ? conf.interpret_threshold : 0};
     void (*translation_observer)(void* arg, u64 pc, u64 descriptor) = nullptr;  // under mutex()
     void* translation_observer_arg = nullptr;
 };
@@ -693,38 +761,27 @@ public:
     // Perf 1: initial-exec (no __tls_get_addr per LookupBlockThunk; 8 bytes of glibc's static TLS surplus)
     static thread_local Impl* t_running __attribute__((tls_model("initial-exec")));
 
-    // x86Sim: tiered translation (shared translations only). This thread's count of how often each block it found
-    // untranslated ran in the interpreter (a block warm on several threads is promoted a little later; no lock).
-    // Whether the block at loc runs there this time: not single-stepped, not the inline objc_msgSend, fewer than
-    // interpret_threshold runs. At the threshold it is promoted: GetBlock (translating) drops its count.
+    // x86Sim: tiered translation (shared translations only).
+    // Whether the block at loc runs in the interpreter this time: not single-stepped, not the inline objc_msgSend, fewer
+    // than interpret_threshold runs. At the threshold it is promoted: GetBlock (translating) drops its count.
     bool pretranslating = false;
     bool WantInterpret(IR::LocationDescriptor loc, bool translating) {
         const A64::LocationDescriptor l{loc};
         if (pretranslating || l.SingleStepping() || l.PC() == conf.inline_objc_msgsend || emitter.InStaticImage(loc)) {
             return false;  // (an AOT image block not registered yet: GetBlock's locked path registers it)
         }
-        auto it = interp_counts.find(loc.Value());
-        if (it == interp_counts.end()) {
-            // Loaded translations need no warming up. Asked once per block: code is loaded before it first runs.
-            if (emitter.CachedBlockWaiting(loc)) {
-                return false;
-            }
-            // x86Sim RAM 14: blocks that ran once or twice stay here for good (a UI thread: ~500K, 12 MB of buckets
-            // per thread in SpringBoard). Past kInterpCountsMax, forget them: one that comes back runs in the
-            // interpreter up to interpret_threshold more times.
-            if (interp_counts.size() >= kInterpCountsMax) {
-                tsl::robin_map<u64, u32, PcHash>{}.swap(interp_counts);
-            }
-            it = interp_counts.insert({loc.Value(), 0}).first;
-        }
-        if (it.value() >= conf.interpret_threshold) {
-            if (translating) {
-                interp_counts.erase(it);
-            }
+        // Loaded translations need no warming up. Not asked again while the block's runs are counted: code is loaded
+        // before it first runs.
+        if (!shared->heat.Knows(loc.Value()) && emitter.CachedBlockWaiting(loc)) {
             return false;
         }
-        it.value()++;
-        return true;
+        if (shared->heat.Run(loc.Value())) {
+            return true;
+        }
+        if (translating) {
+            shared->heat.Forget(loc.Value());
+        }
+        return false;
     }
     CodePtr InterpStub() {
         CodePtr stub = shared->interp_stub.load(std::memory_order_acquire);
@@ -768,7 +825,7 @@ public:
             insns_run = insns_run + n;
             const IR::LocationDescriptor next = GetCurrentLocation();
             if (r == InterpStop::Unsupported) {
-                interp_counts[next.Value()] = static_cast<u32>(conf.interpret_threshold);
+                shared->heat.MakeDue(next.Value());
                 __atomic_fetch_add(&shared->stats.interp_unsupported, 1, __ATOMIC_RELAXED);
                 break;
             }
@@ -779,8 +836,6 @@ public:
         __atomic_fetch_add(&shared->stats.interp_blocks, blocks_run, __ATOMIC_RELAXED);
         __atomic_fetch_add(&shared->stats.interp_insns, insns_run, __ATOMIC_RELAXED);
     }
-    static constexpr size_t kInterpCountsMax = 64 * 1024;
-    tsl::robin_map<u64, u32, PcHash> interp_counts;  // x86Sim: WantInterpret
     sigjmp_buf* interp_leave = nullptr;  // x86Sim: set while InterpretBlock runs on this Jit's innermost Run
     bool InInterpreter() const {
         return interp_leave != nullptr;
@@ -888,7 +943,7 @@ private:
                 return ep;
             }
             // x86Sim: tiered translation: not translated (the lock-free map just missed): a cold block runs in the
-            // interpreter (InterpThunk, through the stub). No lock: the counts are this thread's. A block that an image
+            // interpreter (InterpThunk, through the stub). No lock: see BlockHeat. A block that an image
             // cache or an image region has goes on to the locked path below, which registers it.
             if (conf.interpret_threshold) {
                 if (WantInterpret(current_location, true)) {
