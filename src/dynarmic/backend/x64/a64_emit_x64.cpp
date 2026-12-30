@@ -194,6 +194,11 @@ void A64EmitX64::OnFastmemFault(u64 rip) {
 }
 
 std::optional<u64> A64EmitX64::BlockContaining(u64 rip) {
+    if (const LoadedRegion* const r = RegionAt(rip)) {  // its blocks need not be registered to run
+        const u64 off = rip - r->base;
+        const RegionBlock* const b = std::find_if(r->blocks, r->blocks + r->n_blocks, [off](const RegionBlock& x) { return off - x.off < x.size; });
+        return b != r->blocks + r->n_blocks ? std::optional<u64>{b->desc} : std::nullopt;
+    }
     for (const auto& [l, bd] : block_descriptors) {
         const u64 e = reinterpret_cast<u64>(bd.entrypoint);
         if (rip >= e && rip < e + bd.size) {

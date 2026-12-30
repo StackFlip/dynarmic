@@ -151,6 +151,8 @@ public:
 
     // x86sim: true when any translated (or static-image) block was found in the ranges
     bool InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges);
+    // The blocks of loaded image regions too, which can run without being registered.
+    void InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& locations);
 
     /// x86Sim Speed 8 (shared translations): GetBlock's FastDispatch probe (one atomic 16-byte read of the entry the
     /// dispatcher would use) and fill (only with the shared mutex held).
@@ -425,11 +427,13 @@ protected:
         size_t n_blocks;
         const RegionLink* links;  // sorted by site
         size_t n_links;
+        const u32* links_by_target;  // indexes into links, sorted by target
         const LoadedMarker* markers;  // sorted by site
         size_t n_markers;
         const LoadedRestart* restarts;  // sorted by site
         size_t n_restarts;
         std::vector<u8> state;  // CachedBlock::State of each block
+        bool in_use;            // some of its blocks were made available: they and what they link to can run
         void* tables;           // mapping of the file's tables
         size_t tables_size;
     };
@@ -439,6 +443,8 @@ protected:
     LoadedRegion* RegionForGuest(u64 pc);
     CodePtr ActivateRegionBlock(IR::LocationDescriptor location, u64 pc);
     bool InImageRegion(u64 desc);
+    void UnlinkRegionBlock(const LoadedRegion& r, u64 desc);
+    void DropRegionBlock(u64 desc);
     void UnloadImageRegions();
     // The host values code in the image area loads from the prelude (GenImageSlots), by RelocKind
     u64* image_slots = nullptr;
